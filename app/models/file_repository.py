@@ -92,6 +92,71 @@ _INSERT_OWNER_ACCESS_POLICY_SQL = """
     RETURNING id
 """
 
+_SELECT_ACCESSIBLE_FILES_SQL = """
+    SELECT
+        id,
+        owner_id,
+        original_size_bytes,
+        encrypted_size_bytes,
+        created_at,
+        permission
+    FROM (
+        SELECT DISTINCT ON (f.id)
+            f.id,
+            f.owner_id,
+            f.original_size_bytes,
+            f.encrypted_size_bytes,
+            f.created_at,
+            ap.permission
+        FROM files AS f
+        INNER JOIN file_access AS fa
+            ON fa.file_id = f.id
+           AND fa.user_id = %s
+           AND fa.status = 'active'
+           AND fa.revoked_at IS NULL
+        INNER JOIN access_policies AS ap
+            ON ap.file_id = f.id
+           AND ap.user_id = %s
+           AND ap.status = 'active'
+           AND ap.permission IN ('owner', 'download')
+        ORDER BY
+            f.id,
+            CASE WHEN ap.permission = 'owner' THEN 0 ELSE 1 END
+    ) AS accessible
+    ORDER BY created_at DESC
+"""
+
+_SELECT_AUTHORIZED_DOWNLOAD_RECORD_SQL = """
+    SELECT
+        f.id,
+        f.owner_id,
+        f.encrypted_filename,
+        f.encrypted_filename_nonce,
+        f.mime_type,
+        f.original_size_bytes,
+        f.encrypted_size_bytes,
+        f.object_key,
+        f.file_hash,
+        f.created_at,
+        fa.wrapped_dek,
+        fa.key_version,
+        ap.permission
+    FROM files AS f
+    INNER JOIN file_access AS fa
+        ON fa.file_id = f.id
+       AND fa.user_id = %s
+       AND fa.status = 'active'
+       AND fa.revoked_at IS NULL
+    INNER JOIN access_policies AS ap
+        ON ap.file_id = f.id
+       AND ap.user_id = %s
+       AND ap.status = 'active'
+       AND ap.permission IN ('owner', 'download')
+    WHERE f.id = %s
+    ORDER BY CASE WHEN ap.permission = 'owner' THEN 0 ELSE 1 END
+    LIMIT 1
+"""
+
 
 class FileRepositoryError(Exception):
     """Safe, generic error raised for file metadata database failures."""
@@ -117,6 +182,56 @@ class FileRecord:
     object_key: str
     file_hash: str
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class AccessibleFileRecord:
+    """Non-sensitive file metadata safe to display on the authenticated dashboard."""
+
+    id: UUID
+    owner_id: UUID
+    original_size_bytes: int
+    encrypted_size_bytes: int
+    created_at: datetime
+    permission: str
+    is_owner: bool
+
+
+@dataclass(frozen=True)
+class AuthorizedDownloadRecord:
+    """Restricted download record holding encrypted metadata and wrapped DEK.
+
+    Used strictly inside ``app.files.download`` after verifying active
+    ``file_access`` and ``access_policies`` rows for the requesting user.
+    """
+
+    id: UUID
+    owner_id: UUID
+    encrypted_filename: bytes
+    encrypted_filename_nonce: bytes
+    mime_type: str
+    original_size_bytes: int
+    encrypted_size_bytes: int
+    object_key: str
+    file_hash: str
+    created_at: datetime
+    wrapped_dek: bytes
+    key_version: int
+    permission: str
+
+    def __repr__(self) -> str:
+        """Redact wrapped DEK, encrypted filename, and storage object key."""
+        return (
+            f"AuthorizedDownloadRecord(id={self.id!r}, owner_id={self.owner_id!r}, "
+            f"encrypted_filename=<{len(self.encrypted_filename)} bytes>, "
+            f"encrypted_filename_nonce=<{len(self.encrypted_filename_nonce)} bytes>, "
+            f"mime_type={self.mime_type!r}, "
+            f"original_size_bytes={self.original_size_bytes}, "
+            f"encrypted_size_bytes={self.encrypted_size_bytes}, "
+            f"object_key=<REDACTED>, file_hash={self.file_hash!r}, "
+            f"wrapped_dek=<REDACTED>, key_version={self.key_version}, "
+            f"permission={self.permission!r})"
+        )
 
 
 @contextmanager
@@ -290,3 +405,83 @@ def create_file_with_owner_access(
         raise FileRepositoryError("Unable to store file metadata.") from None
 
     return _row_to_file_record(file_row)
+
+
+def list_accessible_files(
+    user_id: UUID | str,
+    *,
+    conn: psycopg.Connection | None = None,
+) -> list[AccessibleFileRecord]:
+    """List non-sensitive metadata for files the user may actively download.
+
+    Requires BOTH an active ``file_access`` grant (``status = 'active'`` and
+    ``revoked_at IS NULL``) AND an active ``access_policies`` row granting
+    ``'owner'`` or ``'download'`` permission.
+    """
+    uid = _normalize_uuid(user_id, "user ID")
+
+    try:
+        with _acquire_connection(conn) as active_conn:
+            with active_conn.cursor() as cur:
+                cur.execute(_SELECT_ACCESSIBLE_FILES_SQL, (uid, uid))
+                rows = cur.fetchall()
+    except (DatabaseConnectionError, psycopg.Error, RuntimeError):
+        raise FileRepositoryError("Unable to retrieve accessible files.") from None
+
+    return [
+        AccessibleFileRecord(
+            id=row[0],
+            owner_id=row[1],
+            original_size_bytes=row[2],
+            encrypted_size_bytes=row[3],
+            created_at=row[4],
+            permission=row[5],
+            is_owner=(row[1] == uid or row[5] == "owner"),
+        )
+        for row in rows
+    ]
+
+
+def get_authorized_download_record(
+    file_id: UUID | str,
+    user_id: UUID | str,
+    *,
+    conn: psycopg.Connection | None = None,
+) -> AuthorizedDownloadRecord | None:
+    """Return an authorized download record iff ``user_id`` may download ``file_id``.
+
+    Returns ``None`` identically for nonexistent files, revoked/expired grants,
+    and unauthorized users so callers never leak file existence.
+    """
+    fid = _normalize_uuid(file_id, "file ID")
+    uid = _normalize_uuid(user_id, "user ID")
+
+    try:
+        with _acquire_connection(conn) as active_conn:
+            with active_conn.cursor() as cur:
+                cur.execute(
+                    _SELECT_AUTHORIZED_DOWNLOAD_RECORD_SQL,
+                    (uid, uid, fid),
+                )
+                row = cur.fetchone()
+    except (DatabaseConnectionError, psycopg.Error, RuntimeError):
+        raise FileRepositoryError("Unable to retrieve file download record.") from None
+
+    if row is None:
+        return None
+
+    return AuthorizedDownloadRecord(
+        id=row[0],
+        owner_id=row[1],
+        encrypted_filename=bytes(row[2]),
+        encrypted_filename_nonce=bytes(row[3]),
+        mime_type=row[4],
+        original_size_bytes=row[5],
+        encrypted_size_bytes=row[6],
+        object_key=row[7],
+        file_hash=row[8],
+        created_at=row[9],
+        wrapped_dek=bytes(row[10]),
+        key_version=row[11],
+        permission=row[12],
+    )

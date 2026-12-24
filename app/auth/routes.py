@@ -41,6 +41,8 @@ from app.auth.registration import (
     register_user,
 )
 from app.extensions import limiter
+from app.files.download import get_dashboard_file_items
+from app.models.file_repository import FileRepositoryError
 
 
 auth_bp = Blueprint("auth", __name__)
@@ -254,6 +256,13 @@ def logout():
 @auth_bp.get("/dashboard")
 @login_required
 def dashboard():
+    accessible_files = []
+    files_error = None
+    try:
+        accessible_files = get_dashboard_file_items(session["user_id"])
+    except (FileRepositoryError, ValueError):
+        files_error = "Unable to load your accessible files right now."
+
     return _apply_no_store(
         make_response(
             render_template(
@@ -261,6 +270,8 @@ def dashboard():
                 username=session.get("username", ""),
                 email=session.get("email", ""),
                 account_status=session.get("account_status", ""),
+                accessible_files=accessible_files,
+                files_error=files_error,
             )
         )
     )

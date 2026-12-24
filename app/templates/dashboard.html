@@ -28,8 +28,8 @@
                 <p class="eyebrow">Authenticated Dashboard</p>
                 <h1>Welcome back, <span class="accent">{{ username }}</span></h1>
                 <p class="lead">
-                    Encrypted file upload is currently available below. File listing, download,
-                    deletion, and sharing are still under development.
+                    Encrypted file upload, listing, and password-confirmed download are available
+                    below. File sharing and deletion are still under development.
                 </p>
             </section>
 
@@ -92,9 +92,91 @@
                     </form>
 
                     <p class="muted-note">
-                        File listing, download, deletion, and sharing controls are not yet available
-                        in the UI.
+                        File sharing and deletion controls are not yet available in the UI.
                     </p>
+                </article>
+            </section>
+
+            <section class="files-section" aria-label="Accessible encrypted files">
+                <article class="card">
+                    <span class="card-badge badge-cyan">Vault</span>
+                    <h2>Your Accessible Files</h2>
+                    <p>
+                        Filenames stay encrypted in the database and are decrypted only after you
+                        confirm your account password to download a file. Passwords and private keys
+                        are never stored in your session.
+                    </p>
+
+                    {% if download_error %}
+                    <div class="alert alert-error" role="alert">
+                        {{ download_error }}
+                    </div>
+                    {% endif %}
+
+                    {% if files_error %}
+                    <div class="alert alert-error" role="alert">
+                        {{ files_error }}
+                    </div>
+                    {% endif %}
+
+                    {% if accessible_files %}
+                    <div class="table-wrap">
+                        <table class="files-table">
+                            <thead>
+                                <tr>
+                                    <th scope="col">File</th>
+                                    <th scope="col">Access</th>
+                                    <th scope="col">Size</th>
+                                    <th scope="col">Uploaded</th>
+                                    <th scope="col">Download</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for item in accessible_files %}
+                                <tr>
+                                    <td>
+                                        <div class="file-label">Encrypted filename</div>
+                                        <div class="file-id">ID: <code title="{{ item.id }}">{{ item.short_id }}</code></div>
+                                    </td>
+                                    <td>
+                                        <span class="status-pill status-pill-cyan">{{ item.permission }}</span>
+                                    </td>
+                                    <td>
+                                        <div>{{ item.original_size_display }}</div>
+                                        <div class="file-sub">Blob: {{ item.encrypted_size_display }}</div>
+                                    </td>
+                                    <td>
+                                        <div class="file-date">{{ item.uploaded_at_display }}</div>
+                                    </td>
+                                    <td>
+                                        <form
+                                            method="post"
+                                            action="{{ url_for('files.download_file', file_id=item.id) }}"
+                                            class="download-form"
+                                        >
+                                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                            <label class="sr-only" for="pw-{{ item.id }}">Confirm password for file {{ item.short_id }}</label>
+                                            <input
+                                                id="pw-{{ item.id }}"
+                                                name="password"
+                                                type="password"
+                                                placeholder="Confirm password"
+                                                autocomplete="current-password"
+                                                required
+                                            >
+                                            <button type="submit" class="btn btn-secondary btn-sm">Decrypt &amp; Download</button>
+                                        </form>
+                                    </td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% elif not files_error %}
+                    <p class="muted-note">
+                        No accessible files found yet. Upload an encrypted file above to get started.
+                    </p>
+                    {% endif %}
                 </article>
             </section>
         </main>

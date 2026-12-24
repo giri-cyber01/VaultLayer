@@ -25,6 +25,14 @@ class ObjectStorageConfigError(ObjectStorageError):
     """Raised when required S3-compatible storage settings are missing/invalid."""
 
 
+class ObjectNotFoundError(ObjectStorageError):
+    """Raised when the requested object does not exist in private storage."""
+
+
+class ObjectTooLargeError(ObjectStorageError):
+    """Raised when a retrieved object exceeds the enforced byte limit."""
+
+
 class ObjectStorageBackend(Protocol):
     """Minimal protocol implemented by S3 storage adapters and test fakes."""
 
@@ -35,6 +43,13 @@ class ObjectStorageBackend(Protocol):
         *,
         content_type: str = OPAQUE_BINARY_CONTENT_TYPE,
     ) -> None: ...
+
+    def get_object(
+        self,
+        object_key: str,
+        *,
+        max_bytes: int,
+    ) -> bytes: ...
 
     def delete_object(self, object_key: str) -> None: ...
 
@@ -170,6 +185,74 @@ class S3ObjectStorage:
         except Exception:
             raise ObjectStorageError("Unable to store encrypted object.") from None
 
+    def get_object(
+        self,
+        object_key: str,
+        *,
+        max_bytes: int,
+    ) -> bytes:
+        """Retrieve an encrypted object while strictly enforcing ``max_bytes``.
+
+        Checks reported ``ContentLength`` before reading and reads at most
+        ``max_bytes + 1`` bytes from the streaming body so oversized or
+        malformed objects cannot exhaust memory.
+
+        Raises:
+            ObjectNotFoundError: When the object key does not exist.
+            ObjectTooLargeError: When the object exceeds ``max_bytes``.
+            ObjectStorageError: On invalid key, malformed response, or failure.
+        """
+        key = _validate_object_key(object_key)
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+            raise ObjectStorageError("Invalid object size limit.")
+
+        client = self._get_client()
+        try:
+            response = client.get_object(
+                Bucket=self._config.bucket_name,
+                Key=key,
+            )
+        except Exception as exc:
+            if _is_not_found_error(exc):
+                raise ObjectNotFoundError("Encrypted object was not found.") from None
+            raise ObjectStorageError("Unable to retrieve encrypted object.") from None
+
+        if not isinstance(response, dict):
+            raise ObjectStorageError("Invalid encrypted object response.")
+
+        content_length = response.get("ContentLength")
+        body = response.get("Body")
+
+        try:
+            if content_length is not None:
+                if isinstance(content_length, bool) or not isinstance(content_length, int):
+                    raise ObjectStorageError("Invalid encrypted object response.")
+                if content_length < 0:
+                    raise ObjectStorageError("Invalid encrypted object response.")
+                if content_length > max_bytes:
+                    raise ObjectTooLargeError("Encrypted object exceeds maximum allowed size.")
+
+            if body is None or not callable(getattr(body, "read", None)):
+                raise ObjectStorageError("Invalid encrypted object response.")
+
+            data = body.read(max_bytes + 1)
+            if not isinstance(data, bytes):
+                raise ObjectStorageError("Invalid encrypted object response.")
+            if len(data) > max_bytes:
+                raise ObjectTooLargeError("Encrypted object exceeds maximum allowed size.")
+            return data
+        except (ObjectNotFoundError, ObjectTooLargeError, ObjectStorageError):
+            raise
+        except Exception:
+            raise ObjectStorageError("Unable to read encrypted object.") from None
+        finally:
+            close_fn = getattr(body, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     def delete_object(self, object_key: str) -> None:
         """Delete an object from the private bucket (e.g., compensating cleanup)."""
         key = _validate_object_key(object_key)
@@ -181,6 +264,22 @@ class S3ObjectStorage:
             )
         except Exception:
             raise ObjectStorageError("Unable to delete encrypted object.") from None
+
+
+def _is_not_found_error(exc: Exception) -> bool:
+    """Detect S3/botocore missing-object errors without coupling to botocore imports."""
+    response = getattr(exc, "response", None)
+    if not isinstance(response, dict):
+        return False
+    error = response.get("Error")
+    if isinstance(error, dict):
+        code = str(error.get("Code", ""))
+        if code in {"NoSuchKey", "404", "NotFound"}:
+            return True
+    metadata = response.get("ResponseMetadata")
+    if isinstance(metadata, dict) and metadata.get("HTTPStatusCode") == 404:
+        return True
+    return False
 
 
 def get_object_storage() -> S3ObjectStorage:
