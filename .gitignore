@@ -43,3 +43,5 @@ desktop.ini
 *.swp
 *.swo
 *~
+.neon
+node_modules/

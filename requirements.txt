@@ -5,3 +5,4 @@ cryptography
 Flask-WTF
 Flask-Limiter
 gunicorn
+boto3

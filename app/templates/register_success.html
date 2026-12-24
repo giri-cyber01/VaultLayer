@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Save Your Recovery Credential — VaultLayer</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <div class="page-shell">
+        <header class="site-header">
+            <a href="{{ url_for('index') }}" class="brand">
+                <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <path d="M12 2L4 5.5v6.2c0 5.1 3.4 9.7 8 11.3 4.6-1.6 8-6.2 8-11.3V5.5L12 2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+                    <rect x="9" y="10.5" width="6" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/>
+                    <path d="M10.2 10.5V9.1a1.8 1.8 0 0 1 3.6 0v1.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>
+                <span class="brand-name">VaultLayer</span>
+            </a>
+            <span class="status-pill">One-Time Notice</span>
+        </header>
+
+        <main class="auth-main">
+            <section class="auth-card auth-card-wide" aria-labelledby="success-heading">
+                <p class="eyebrow">Account Created</p>
+                <h1 id="success-heading" class="auth-title">Welcome, {{ username }}</h1>
+                <p class="auth-subtitle">
+                    Your account is ready. Before signing in, save the one-time recovery credential
+                    below in a safe offline location.
+                </p>
+
+                <div class="alert alert-warning" role="alert">
+                    <strong>Important: Save this credential now.</strong>
+                    VaultLayer stores only a salted hash of this credential and cannot recover or
+                    display it again once you leave this page.
+                </div>
+
+                <div class="recovery-box">
+                    <span class="recovery-label">One-Time Recovery Credential</span>
+                    <output id="recovery-credential" class="recovery-value">{{ recovery_credential }}</output>
+                    <button type="button" id="copy-recovery-btn" class="btn btn-secondary btn-sm">Copy Credential</button>
+                </div>
+
+                <p class="recovery-note">
+                    Without your password or this recovery credential, encrypted data tied to your
+                    account key cannot be unlocked.
+                </p>
+
+                <a href="{{ url_for('auth.login') }}" class="btn btn-primary btn-block">I Have Saved It — Go to Sign In</a>
+            </section>
+        </main>
+
+        <footer class="site-footer">
+            <p>VaultLayer &middot; Your Data. Your Keys. Your Control.</p>
+        </footer>
+    </div>
+
+    <script>
+        (function () {
+            var btn = document.getElementById("copy-recovery-btn");
+            var target = document.getElementById("recovery-credential");
+            if (!btn || !target) return;
+            btn.addEventListener("click", function () {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(target.textContent.trim()).then(function () {
+                        btn.textContent = "Copied";
+                    });
+                }
+            });
+        })();
+    </script>
+</body>
+</html>

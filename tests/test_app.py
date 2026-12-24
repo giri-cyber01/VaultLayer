@@ -20,7 +20,11 @@ class VaultLayerAppTests(unittest.TestCase):
         self.assertIsInstance(self.app, Flask)
         self.assertTrue(self.app.config["TESTING"])
         self.assertFalse(self.app.config["DEBUG"])
-        self.assertEqual(self.app.config["MAX_CONTENT_LENGTH"], 5 * 1024 * 1024)
+        self.assertEqual(self.app.config["MAX_UPLOAD_BYTES"], 5 * 1024 * 1024)
+        self.assertEqual(
+            self.app.config["MAX_CONTENT_LENGTH"],
+            5 * 1024 * 1024 + 64 * 1024,
+        )
 
     def test_home_page_returns_200(self) -> None:
         response = self.client.get("/")

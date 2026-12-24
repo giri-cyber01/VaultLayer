@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dashboard — VaultLayer</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <div class="page-shell">
+        <header class="site-header">
+            <a href="{{ url_for('auth.dashboard') }}" class="brand">
+                <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                    <path d="M12 2L4 5.5v6.2c0 5.1 3.4 9.7 8 11.3 4.6-1.6 8-6.2 8-11.3V5.5L12 2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+                    <rect x="9" y="10.5" width="6" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/>
+                    <path d="M10.2 10.5V9.1a1.8 1.8 0 0 1 3.6 0v1.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>
+                <span class="brand-name">VaultLayer</span>
+            </a>
+            <form method="post" action="{{ url_for('auth.logout') }}" class="logout-form">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-secondary btn-sm">Sign Out</button>
+            </form>
+        </header>
+
+        <main class="dashboard-main">
+            <section class="dashboard-hero">
+                <p class="eyebrow">Authenticated Dashboard</p>
+                <h1>Welcome back, <span class="accent">{{ username }}</span></h1>
+                <p class="lead">
+                    Encrypted file upload is currently available below. File listing, download,
+                    deletion, and sharing are still under development.
+                </p>
+            </section>
+
+            <section class="dashboard-grid" aria-label="Account and workspace summary">
+                <article class="card">
+                    <span class="card-badge badge-cyan">Account</span>
+                    <h2>Profile Details</h2>
+                    <dl class="detail-list">
+                        <div>
+                            <dt>Username</dt>
+                            <dd>{{ username }}</dd>
+                        </div>
+                        <div>
+                            <dt>Email</dt>
+                            <dd>{{ email }}</dd>
+                        </div>
+                        <div>
+                            <dt>Status</dt>
+                            <dd><span class="status-pill status-pill-cyan">{{ account_status }}</span></dd>
+                        </div>
+                    </dl>
+                </article>
+
+                <article class="card">
+                    <span class="card-badge badge-cyan">Upload</span>
+                    <h2>Upload Encrypted File</h2>
+                    <p>
+                        Files are encrypted with <code>AES-256-GCM</code> and stored separately in
+                        private object storage with encrypted filenames. Maximum file size:
+                        <strong>5 MiB</strong> (default user quota: <strong>25 MiB</strong>).
+                    </p>
+
+                    {% if upload_error %}
+                    <div class="alert alert-error" role="alert">
+                        {{ upload_error }}
+                    </div>
+                    {% endif %}
+
+                    {% if upload_success %}
+                    <div class="alert alert-success" role="status">
+                        Encrypted file uploaded successfully (ID:
+                        <code>{{ upload_success.file_id }}</code>,
+                        original: {{ upload_success.original_size_bytes }} bytes,
+                        stored ciphertext: {{ upload_success.encrypted_size_bytes }} bytes).
+                    </div>
+                    {% endif %}
+
+                    <form
+                        method="post"
+                        action="{{ url_for('files.upload_file') }}"
+                        enctype="multipart/form-data"
+                        class="auth-form"
+                    >
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <div class="form-group">
+                            <label for="file">Select file</label>
+                            <input id="file" name="file" type="file" required>
+                        </div>
+                        <button type="submit" class="btn btn-primary btn-block">Encrypt &amp; Upload</button>
+                    </form>
+
+                    <p class="muted-note">
+                        File listing, download, deletion, and sharing controls are not yet available
+                        in the UI.
+                    </p>
+                </article>
+            </section>
+        </main>
+
+        <footer class="site-footer">
+            <p>VaultLayer &middot; Your Data. Your Keys. Your Control.</p>
+        </footer>
+    </div>
+</body>
+</html>

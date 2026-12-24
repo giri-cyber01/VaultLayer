@@ -1,15 +1,37 @@
 """Application configuration classes for VaultLayer."""
 
+from datetime import timedelta
 import os
+from pathlib import Path
 import secrets
 
 from dotenv import load_dotenv
 
 
-# Load a local .env file only outside production.
-# Existing environment variables always take precedence (override=False).
-if os.environ.get("FLASK_ENV", "development").strip().lower() != "production":
-    load_dotenv(override=False)
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def load_local_env() -> list[str]:
+    """Load local env files outside production without overriding real env vars.
+
+    Precedence (highest to lowest):
+      1. Existing process environment variables (override=False)
+      2. .env.local (e.g., Neon CLI deployment values)
+      3. .env (general local development values)
+    """
+    if os.environ.get("FLASK_ENV", "development").strip().lower() == "production":
+        return []
+
+    loaded: list[str] = []
+    for filename in (".env.local", ".env"):
+        env_path = BASE_DIR / filename
+        if env_path.is_file():
+            load_dotenv(dotenv_path=env_path, override=False)
+            loaded.append(filename)
+    return loaded
+
+
+load_local_env()
 
 
 class BaseConfig:
@@ -17,16 +39,51 @@ class BaseConfig:
 
     SECRET_KEY = os.environ.get("SECRET_KEY")
 
+    # Neon PostgreSQL connection settings (never hardcoded; read from env).
+    DATABASE_URL = os.environ.get("DATABASE_URL")
+    DB_CONNECT_TIMEOUT = int(os.environ.get("DB_CONNECT_TIMEOUT", "10"))
+
+    # S3-compatible private object storage settings (e.g., Neon Object Storage).
+    S3_ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL")
+    S3_BUCKET_NAME = os.environ.get("S3_BUCKET_NAME")
+    S3_REGION = os.environ.get("S3_REGION")
+    S3_ACCESS_KEY_ID = os.environ.get("S3_ACCESS_KEY_ID")
+    S3_SECRET_ACCESS_KEY = os.environ.get("S3_SECRET_ACCESS_KEY")
+
     # Approved security & storage defaults (bytes / bits).
-    MAX_CONTENT_LENGTH = int(os.environ.get("MAX_UPLOAD_BYTES", 5 * 1024 * 1024))
+    # Allow 64 KiB for multipart/form-data headers, boundaries, and CSRF field
+    # while routes keep enforcing MAX_UPLOAD_BYTES (5 MiB) on actual file data.
+    MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", 5 * 1024 * 1024))
+    MULTIPART_OVERHEAD_BYTES = 64 * 1024
+    MAX_CONTENT_LENGTH = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES
     USER_QUOTA_BYTES = int(os.environ.get("USER_QUOTA_BYTES", 25 * 1024 * 1024))
     GLOBAL_QUOTA_BYTES = int(os.environ.get("GLOBAL_QUOTA_BYTES", 4 * 1024 * 1024 * 1024))
     RSA_KEY_SIZE = 2048
     AES_KEY_SIZE = 256
 
-    # Safe cookie defaults.
+    # Session & cookie security defaults.
+    SESSION_COOKIE_NAME = "vaultlayer_session"
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
+    PERMANENT_SESSION_LIFETIME = timedelta(
+        minutes=int(os.environ.get("SESSION_LIFETIME_MINUTES", "30"))
+    )
+
+    # CSRF protection (Flask-WTF).
+    WTF_CSRF_ENABLED = True
+    WTF_CSRF_TIME_LIMIT = 3600
+
+    # Rate limiting (Flask-Limiter).
+    # Note: "memory://" is safe only for local development or single-worker
+    # prototypes. For multi-worker production deployments, set
+    # RATELIMIT_STORAGE_URI to a shared backend (e.g., Redis).
+    RATELIMIT_ENABLED = True
+    RATELIMIT_STORAGE_URI = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+    RATELIMIT_HEADERS_ENABLED = True
+    RATELIMIT_SWALLOW_ERRORS = False
+    REGISTER_RATE_LIMIT = os.environ.get("REGISTER_RATE_LIMIT", "5 per minute;20 per hour")
+    LOGIN_RATE_LIMIT = os.environ.get("LOGIN_RATE_LIMIT", "10 per minute;60 per hour")
+    UPLOAD_RATE_LIMIT = os.environ.get("UPLOAD_RATE_LIMIT", "10 per minute;30 per hour")
 
     DEBUG = False
     TESTING = False
@@ -54,6 +111,7 @@ class TestingConfig(BaseConfig):
     DEBUG = False
     SESSION_COOKIE_SECURE = False
     SECRET_KEY = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+    RATELIMIT_STORAGE_URI = "memory://"
 
 
 class ProductionConfig(BaseConfig):
@@ -70,9 +128,11 @@ class ProductionConfig(BaseConfig):
             raise RuntimeError(
                 "Missing required SECRET_KEY environment variable for production."
             )
+        if len(secret_key) < 16:
+            raise RuntimeError(
+                "SECRET_KEY environment variable is too short for production."
+            )
         cls.SECRET_KEY = secret_key
-        # Future tasks will also require DATABASE_URL and Neon Object Storage
-        # credentials here before connecting those services.
 
 
 CONFIG_MAP = {

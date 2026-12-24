@@ -10,15 +10,18 @@
 <body>
     <div class="page-shell">
         <header class="site-header">
-            <div class="brand">
+            <a href="{{ url_for('index') }}" class="brand">
                 <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                     <path d="M12 2L4 5.5v6.2c0 5.1 3.4 9.7 8 11.3 4.6-1.6 8-6.2 8-11.3V5.5L12 2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
                     <rect x="9" y="10.5" width="6" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/>
                     <path d="M10.2 10.5V9.1a1.8 1.8 0 0 1 3.6 0v1.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
                 </svg>
                 <span class="brand-name">VaultLayer</span>
-            </div>
-            <span class="status-pill">Foundation Build</span>
+            </a>
+            <nav class="header-nav" aria-label="Primary">
+                <a href="{{ url_for('auth.login') }}" class="nav-link">Sign In</a>
+                <a href="{{ url_for('auth.register_page') }}" class="btn btn-primary btn-sm">Create Account</a>
+            </nav>
         </header>
 
         <main>
@@ -31,22 +34,27 @@
                     separately from database metadata, and protected under their own cryptographic keys.
                 </p>
 
+                <div class="hero-actions">
+                    <a href="{{ url_for('auth.register_page') }}" class="btn btn-primary">Create Account</a>
+                    <a href="{{ url_for('auth.login') }}" class="btn btn-secondary">Sign In</a>
+                </div>
+
                 <div class="notice-banner" role="status">
                     <span class="notice-dot" aria-hidden="true"></span>
                     <p>
-                        <strong>Early foundation stage:</strong> Only the web application shell and
-                        health check are live right now. Authentication, encryption, database storage,
-                        and file uploads have not been implemented yet.
+                        <strong>Development beta:</strong> Account registration, login, and the
+                        dashboard shell are available for testing. File upload, browser-based
+                        encryption controls, and file sharing are not live in the UI yet.
                     </p>
                 </div>
             </section>
 
             <section class="roadmap-section" aria-labelledby="roadmap-heading">
-                <h2 id="roadmap-heading">Planned Architecture</h2>
+                <h2 id="roadmap-heading">Planned File Platform</h2>
                 <div class="card-grid">
                     <article class="card">
-                        <span class="card-badge">Planned</span>
-                        <h3>Hybrid Encryption</h3>
+                        <span class="card-badge">Planned UI</span>
+                        <h3>Encrypted Uploads</h3>
                         <p>
                             Per-file <code>AES-256-GCM</code> encryption with unique keys wrapped by
                             each user's <code>RSA-2048</code> (<code>RSA-OAEP</code>) public key.
@@ -54,16 +62,16 @@
                     </article>
 
                     <article class="card">
-                        <span class="card-badge">Planned</span>
-                        <h3>Key Ownership &amp; Recovery</h3>
+                        <span class="card-badge">Planned UI</span>
+                        <h3>Controlled Sharing</h3>
                         <p>
-                            Password-derived key protection for user private keys, paired with
-                            one-time recovery codes and encrypted filenames in metadata.
+                            Least-privilege sharing policies and per-recipient key wrapping without
+                            duplicating encrypted blobs.
                         </p>
                     </article>
 
                     <article class="card">
-                        <span class="card-badge">Planned</span>
+                        <span class="card-badge">Planned UI</span>
                         <h3>Isolated Cloud Storage</h3>
                         <p>
                             Encrypted file blobs stored separately in private object storage, with
