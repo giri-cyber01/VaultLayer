@@ -1,0 +1,7 @@
+Flask
+python-dotenv
+psycopg[binary]
+cryptography
+Flask-WTF
+Flask-Limiter
+gunicorn
