@@ -85,6 +85,7 @@ class BaseConfig:
     LOGIN_RATE_LIMIT = os.environ.get("LOGIN_RATE_LIMIT", "10 per minute;60 per hour")
     UPLOAD_RATE_LIMIT = os.environ.get("UPLOAD_RATE_LIMIT", "10 per minute;30 per hour")
     DOWNLOAD_RATE_LIMIT = os.environ.get("DOWNLOAD_RATE_LIMIT", "10 per minute;30 per hour")
+    SHARE_RATE_LIMIT = os.environ.get("SHARE_RATE_LIMIT", "10 per minute;30 per hour")
 
     DEBUG = False
     TESTING = False
@@ -121,6 +122,17 @@ class ProductionConfig(BaseConfig):
     ENV_NAME = "production"
     DEBUG = False
     SESSION_COOKIE_SECURE = True
+    MIN_SECRET_KEY_LENGTH = 32
+    _MIN_SECRET_KEY_UNIQUE_CHARS = 8
+    _WEAK_SECRET_KEY_MARKERS = (
+        "changeme",
+        "change-me",
+        "replace-me",
+        "placeholder",
+        "your-secret",
+        "example-secret",
+        "default-secret",
+    )
 
     @classmethod
     def validate(cls) -> None:
@@ -129,11 +141,26 @@ class ProductionConfig(BaseConfig):
             raise RuntimeError(
                 "Missing required SECRET_KEY environment variable for production."
             )
-        if len(secret_key) < 16:
+        if len(secret_key) < cls.MIN_SECRET_KEY_LENGTH:
             raise RuntimeError(
-                "SECRET_KEY environment variable is too short for production."
+                "SECRET_KEY environment variable must be at least 32 characters in production."
             )
+        lowered = secret_key.lower()
+        if len(set(secret_key)) < cls._MIN_SECRET_KEY_UNIQUE_CHARS or any(
+            marker in lowered for marker in cls._WEAK_SECRET_KEY_MARKERS
+        ):
+            raise RuntimeError(
+                "SECRET_KEY environment variable is too weak for production."
+            )
+
+        database_url = os.environ.get("DATABASE_URL", "").strip()
+        if not database_url:
+            raise RuntimeError(
+                "Missing required DATABASE_URL environment variable for production."
+            )
+
         cls.SECRET_KEY = secret_key
+        cls.DATABASE_URL = database_url
 
 
 CONFIG_MAP = {

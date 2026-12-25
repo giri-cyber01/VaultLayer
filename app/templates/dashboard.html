@@ -28,8 +28,8 @@
                 <p class="eyebrow">Authenticated Dashboard</p>
                 <h1>Welcome back, <span class="accent">{{ username }}</span></h1>
                 <p class="lead">
-                    Encrypted file upload, listing, and password-confirmed download are available
-                    below. File sharing and deletion are still under development.
+                    Encrypted file upload, listing, password-confirmed download, and owner-confirmed
+                    file sharing are available below. File deletion is still under development.
                 </p>
             </section>
 
@@ -92,7 +92,7 @@
                     </form>
 
                     <p class="muted-note">
-                        File sharing and deletion controls are not yet available in the UI.
+                        File deletion controls are not yet available in the UI.
                     </p>
                 </article>
             </section>
@@ -103,13 +103,28 @@
                     <h2>Your Accessible Files</h2>
                     <p>
                         Filenames stay encrypted in the database and are decrypted only after you
-                        confirm your account password to download a file. Passwords and private keys
-                        are never stored in your session.
+                        confirm your account password to download a file. Owners can share an
+                        encrypted file with another active VaultLayer user by confirming their
+                        password. Passwords and private keys are never stored in your session.
                     </p>
 
                     {% if download_error %}
                     <div class="alert alert-error" role="alert">
                         {{ download_error }}
+                    </div>
+                    {% endif %}
+
+                    {% if share_error %}
+                    <div class="alert alert-error" role="alert">
+                        {{ share_error }}
+                    </div>
+                    {% endif %}
+
+                    {% if share_success %}
+                    <div class="alert alert-success" role="status">
+                        File shared successfully (ID:
+                        <code>{{ share_success.file_id }}</code>,
+                        access: {{ share_success.permission }}).
                     </div>
                     {% endif %}
 
@@ -129,6 +144,7 @@
                                     <th scope="col">Size</th>
                                     <th scope="col">Uploaded</th>
                                     <th scope="col">Download</th>
+                                    <th scope="col">Share</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -166,6 +182,38 @@
                                             >
                                             <button type="submit" class="btn btn-secondary btn-sm">Decrypt &amp; Download</button>
                                         </form>
+                                    </td>
+                                    <td>
+                                        {% if item.is_owner %}
+                                        <form
+                                            method="post"
+                                            action="{{ url_for('files.share_file', file_id=item.id) }}"
+                                            class="share-form"
+                                        >
+                                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                            <label class="share-label" for="share-email-{{ item.id }}">Recipient email</label>
+                                            <input
+                                                id="share-email-{{ item.id }}"
+                                                name="recipient_email"
+                                                type="email"
+                                                placeholder="recipient@example.com"
+                                                autocomplete="off"
+                                                required
+                                            >
+                                            <label class="share-label" for="share-pw-{{ item.id }}">Your password</label>
+                                            <input
+                                                id="share-pw-{{ item.id }}"
+                                                name="owner_password"
+                                                type="password"
+                                                placeholder="Confirm your password"
+                                                autocomplete="current-password"
+                                                required
+                                            >
+                                            <button type="submit" class="btn btn-primary btn-sm">Share File</button>
+                                        </form>
+                                        {% else %}
+                                        <span class="file-sub">Shared access only</span>
+                                        {% endif %}
                                     </td>
                                 </tr>
                                 {% endfor %}

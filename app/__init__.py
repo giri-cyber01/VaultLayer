@@ -1,7 +1,8 @@
 """VaultLayer Flask application factory."""
 
-from flask import Flask, jsonify, render_template
+from flask import Flask, jsonify, render_template, request
 from flask_wtf.csrf import CSRFError
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from app.auth.routes import auth_bp
 from app.extensions import csrf, limiter
@@ -17,6 +18,11 @@ def create_app(config_name: str | None = None) -> Flask:
 
     app = Flask(__name__)
     app.config.from_object(config_cls)
+
+    if app.config.get("ENV_NAME") == "production":
+        # Trust Render's single reverse-proxy hop for client IP, scheme, and host
+        # so rate limiting (get_remote_address) and HTTPS checks behave accurately.
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
     init_db(app)
     csrf.init_app(app)
@@ -39,6 +45,11 @@ def register_security_headers(app: Flask) -> None:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        if app.config.get("ENV_NAME") == "production" and request.is_secure:
+            response.headers.setdefault(
+                "Strict-Transport-Security",
+                "max-age=31536000",
+            )
         return response
 
 

@@ -28,6 +28,17 @@ from app.files.download import (
     download_encrypted_file,
     get_dashboard_file_items,
 )
+from app.files.sharing import (
+    GENERIC_SHARE_AUTH_MESSAGE,
+    GENERIC_SHARE_CONFLICT_MESSAGE,
+    GENERIC_SHARE_NOT_FOUND_MESSAGE,
+    ShareAuthenticationError,
+    ShareConflictError,
+    ShareError,
+    ShareNotFoundOrDeniedError,
+    ShareValidationError,
+    share_encrypted_file,
+)
 from app.files.upload import (
     FileQuotaExceededError,
     FileSizeLimitError,
@@ -57,6 +68,24 @@ def _download_limit() -> str:
     return current_app.config["DOWNLOAD_RATE_LIMIT"]
 
 
+def _share_limit() -> str:
+    return current_app.config["SHARE_RATE_LIMIT"]
+
+
+def _render_share_error(status_code: int, title: str, message: str):
+    return _apply_no_store(
+        make_response(
+            render_template(
+                "error.html",
+                status_code=status_code,
+                title=title,
+                message=message,
+            ),
+            status_code,
+        )
+    )
+
+
 def _load_accessible_files():
     try:
         return get_dashboard_file_items(session["user_id"]), None
@@ -70,6 +99,8 @@ def _render_dashboard(
     upload_error: str | None = None,
     upload_success: dict | None = None,
     download_error: str | None = None,
+    share_error: str | None = None,
+    share_success: dict | None = None,
 ):
     accessible_files, files_error = _load_accessible_files()
     return _apply_no_store(
@@ -82,6 +113,8 @@ def _render_dashboard(
                 upload_error=upload_error,
                 upload_success=upload_success,
                 download_error=download_error,
+                share_error=share_error,
+                share_success=share_success,
                 accessible_files=accessible_files,
                 files_error=files_error,
             ),
@@ -219,3 +252,73 @@ def download_file(file_id: str):
         )
     finally:
         del password, result
+
+
+@files_bp.post("/files/<file_id>/share")
+@login_required
+@limiter.limit(_share_limit)
+def share_file(file_id: str):
+    """Share an owner's encrypted file with another active VaultLayer user.
+
+    POST-only so owner passwords never appear in URLs or query strings.
+    Owner identity (``owner_id`` and ``owner_email``) comes exclusively from
+    the authenticated Flask session; any spoofed form fields are ignored.
+    """
+    recipient_email = request.form.get("recipient_email", "")
+    owner_password = request.form.get("owner_password", "")
+    result = None
+
+    try:
+        if not recipient_email.strip() or not owner_password:
+            return _render_dashboard(
+                status_code=400,
+                share_error="Please enter both the recipient's email address and your password.",
+            )
+
+        result = share_encrypted_file(
+            file_id=file_id,
+            owner_id=session["user_id"],
+            owner_email=session.get("email", ""),
+            owner_password=owner_password,
+            recipient_email=recipient_email,
+        )
+        return _render_dashboard(
+            status_code=201,
+            share_success={
+                "file_id": str(result.file_id),
+                "permission": result.permission,
+                "key_version": result.key_version,
+            },
+        )
+    except ShareNotFoundOrDeniedError:
+        return _render_dashboard(
+            status_code=404,
+            share_error=GENERIC_SHARE_NOT_FOUND_MESSAGE,
+        )
+    except ShareAuthenticationError:
+        return _render_dashboard(
+            status_code=401,
+            share_error=GENERIC_SHARE_AUTH_MESSAGE,
+        )
+    except ShareValidationError as exc:
+        return _render_dashboard(
+            status_code=400,
+            share_error=str(exc),
+        )
+    except ShareConflictError:
+        return _render_dashboard(
+            status_code=409,
+            share_error=GENERIC_SHARE_CONFLICT_MESSAGE,
+        )
+    except ShareError:
+        return _render_dashboard(
+            status_code=500,
+            share_error="Unable to share this file right now. Please try again later.",
+        )
+    except Exception:
+        return _render_dashboard(
+            status_code=500,
+            share_error="Unable to share this file right now. Please try again later.",
+        )
+    finally:
+        del owner_password, result

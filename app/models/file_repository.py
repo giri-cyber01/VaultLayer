@@ -157,6 +157,75 @@ _SELECT_AUTHORIZED_DOWNLOAD_RECORD_SQL = """
     LIMIT 1
 """
 
+_SELECT_OWNER_SHARE_RECORD_SQL = """
+    SELECT
+        f.id,
+        f.owner_id,
+        fa.wrapped_dek,
+        fa.key_version
+    FROM files AS f
+    INNER JOIN file_access AS fa
+        ON fa.file_id = f.id
+       AND fa.user_id = %s
+       AND fa.status = 'active'
+       AND fa.revoked_at IS NULL
+    INNER JOIN access_policies AS ap
+        ON ap.file_id = f.id
+       AND ap.user_id = %s
+       AND ap.status = 'active'
+       AND ap.permission = 'owner'
+    WHERE f.id = %s
+      AND f.owner_id = %s
+    LIMIT 1
+"""
+
+# Lock the file, active owner grant, and active owner policy for the duration
+# of the share transaction so concurrent deletions, revocations, or ownership
+# changes cannot race recipient grant creation.
+_LOCK_AND_VERIFY_OWNER_SHARE_SQL = """
+    SELECT
+        f.id,
+        f.owner_id,
+        fa.key_version
+    FROM files AS f
+    INNER JOIN file_access AS fa
+        ON fa.file_id = f.id
+       AND fa.user_id = %s
+       AND fa.status = 'active'
+       AND fa.revoked_at IS NULL
+    INNER JOIN access_policies AS ap
+        ON ap.file_id = f.id
+       AND ap.user_id = %s
+       AND ap.status = 'active'
+       AND ap.permission = 'owner'
+    WHERE f.id = %s
+      AND f.owner_id = %s
+    FOR SHARE OF f, fa, ap
+"""
+
+_INSERT_RECIPIENT_FILE_ACCESS_SQL = """
+    INSERT INTO file_access (
+        file_id,
+        user_id,
+        wrapped_dek,
+        key_version,
+        status
+    )
+    VALUES (%s, %s, %s, %s, 'active')
+    RETURNING id, granted_at
+"""
+
+_INSERT_RECIPIENT_DOWNLOAD_POLICY_SQL = """
+    INSERT INTO access_policies (
+        file_id,
+        user_id,
+        permission,
+        status
+    )
+    VALUES (%s, %s, 'download', 'active')
+    RETURNING id
+"""
+
 
 class FileRepositoryError(Exception):
     """Safe, generic error raised for file metadata database failures."""
@@ -168,6 +237,10 @@ class QuotaExceededError(FileRepositoryError):
 
 class GlobalQuotaExceededError(FileRepositoryError):
     """Raised when an upload would exceed the global storage soft limit."""
+
+
+class ShareAlreadyExistsError(FileRepositoryError):
+    """Raised when an active share grant or download policy already exists."""
 
 
 @dataclass(frozen=True)
@@ -232,6 +305,42 @@ class AuthorizedDownloadRecord:
             f"wrapped_dek=<REDACTED>, key_version={self.key_version}, "
             f"permission={self.permission!r})"
         )
+
+
+@dataclass(frozen=True)
+class OwnerShareRecord:
+    """Restricted owner record holding wrapped DEK and key version for sharing.
+
+    Returned only when the requesting user owns ``files.id`` and holds active
+    ``file_access`` and ``'owner'`` ``access_policies`` rows.
+    """
+
+    file_id: UUID
+    owner_id: UUID
+    wrapped_dek: bytes
+    key_version: int
+
+    def __repr__(self) -> str:
+        """Redact wrapped DEK bytes from logs and tracebacks."""
+        return (
+            f"OwnerShareRecord(file_id={self.file_id!r}, "
+            f"owner_id={self.owner_id!r}, "
+            "wrapped_dek=<REDACTED>, "
+            f"key_version={self.key_version})"
+        )
+
+
+@dataclass(frozen=True)
+class ShareRecord:
+    """Non-sensitive summary returned after creating a recipient file share."""
+
+    file_access_id: UUID
+    access_policy_id: UUID
+    file_id: UUID
+    recipient_user_id: UUID
+    permission: str
+    key_version: int
+    granted_at: datetime
 
 
 @contextmanager
@@ -484,4 +593,157 @@ def get_authorized_download_record(
         wrapped_dek=bytes(row[10]),
         key_version=row[11],
         permission=row[12],
+    )
+
+
+def get_owner_share_record(
+    file_id: UUID | str,
+    owner_id: UUID | str,
+    *,
+    conn: psycopg.Connection | None = None,
+) -> OwnerShareRecord | None:
+    """Return the owner's wrapped DEK and key version iff active owner access exists.
+
+    Requires ``files.owner_id == owner_id`` plus active rows in both
+    ``file_access`` (``status = 'active' AND revoked_at IS NULL``) and
+    ``access_policies`` (``permission = 'owner' AND status = 'active'``).
+    Returns ``None`` identically for missing files, non-owners, and revoked
+    owner records.
+    """
+    fid = _normalize_uuid(file_id, "file ID")
+    oid = _normalize_uuid(owner_id, "owner ID")
+
+    try:
+        with _acquire_connection(conn) as active_conn:
+            with active_conn.cursor() as cur:
+                cur.execute(
+                    _SELECT_OWNER_SHARE_RECORD_SQL,
+                    (oid, oid, fid, oid),
+                )
+                row = cur.fetchone()
+    except (DatabaseConnectionError, psycopg.Error, RuntimeError):
+        raise FileRepositoryError("Unable to retrieve owner share record.") from None
+
+    if row is None:
+        return None
+
+    return OwnerShareRecord(
+        file_id=row[0],
+        owner_id=row[1],
+        wrapped_dek=bytes(row[2]),
+        key_version=row[3],
+    )
+
+
+def create_file_share(
+    *,
+    file_id: UUID | str,
+    owner_id: UUID | str,
+    recipient_user_id: UUID | str,
+    recipient_wrapped_dek: bytes,
+    key_version: int | None = None,
+    conn: psycopg.Connection | None = None,
+) -> ShareRecord | None:
+    """Atomically verify active ownership and grant recipient download access.
+
+    Runs inside a single ``active_conn.transaction()`` block:
+      1. Lock and re-verify ``files``, active owner ``file_access``, and active
+         ``'owner'`` ``access_policies`` with ``FOR SHARE OF f, fa, ap``.
+      2. Confirm the owner's ``key_version`` (and match ``key_version`` if supplied).
+      3. Insert the recipient's active ``file_access`` row using the owner's
+         existing ``key_version``.
+      4. Insert the recipient's active ``'download'`` row in ``access_policies``.
+
+    Returns ``None`` without inserting if the file does not exist or the user
+    no longer holds active owner access.
+
+    Raises:
+        ValueError: On invalid IDs, self-sharing, invalid wrapped DEK, or invalid
+            key_version before touching PostgreSQL.
+        ShareAlreadyExistsError: If an active share grant or download policy
+            already exists for ``(file_id, recipient_user_id)``.
+        FileRepositoryError: On key-version mismatch, constraint error, or
+            database/connection failure.
+    """
+    fid = _normalize_uuid(file_id, "file ID")
+    oid = _normalize_uuid(owner_id, "owner ID")
+    rid = _normalize_uuid(recipient_user_id, "recipient user ID")
+
+    if rid == oid:
+        raise ValueError("Cannot share a file with its owner.")
+    if not isinstance(recipient_wrapped_dek, bytes) or len(recipient_wrapped_dek) == 0:
+        raise ValueError("Invalid recipient wrapped DEK.")
+    if key_version is not None and (
+        isinstance(key_version, bool)
+        or not isinstance(key_version, int)
+        or key_version < 1
+    ):
+        raise ValueError("Invalid key version.")
+
+    try:
+        with _acquire_connection(conn) as active_conn:
+            with active_conn.transaction():
+                with active_conn.cursor() as cur:
+                    cur.execute(
+                        _LOCK_AND_VERIFY_OWNER_SHARE_SQL,
+                        (oid, oid, fid, oid),
+                    )
+                    owner_row = cur.fetchone()
+                    if owner_row is None:
+                        return None
+
+                    owner_key_version = owner_row[2]
+                    if (
+                        isinstance(owner_key_version, bool)
+                        or not isinstance(owner_key_version, int)
+                        or owner_key_version < 1
+                    ):
+                        raise FileRepositoryError("Invalid owner key version.")
+                    if key_version is not None and key_version != owner_key_version:
+                        raise FileRepositoryError(
+                            "File key version changed. Please retry."
+                        )
+
+                    cur.execute(
+                        _INSERT_RECIPIENT_FILE_ACCESS_SQL,
+                        (fid, rid, recipient_wrapped_dek, owner_key_version),
+                    )
+                    access_row = cur.fetchone()
+                    if access_row is None:
+                        raise FileRepositoryError("Unable to store recipient file access.")
+
+                    cur.execute(
+                        _INSERT_RECIPIENT_DOWNLOAD_POLICY_SQL,
+                        (fid, rid),
+                    )
+                    policy_row = cur.fetchone()
+                    if policy_row is None:
+                        raise FileRepositoryError("Unable to store recipient access policy.")
+    except (ShareAlreadyExistsError, FileRepositoryError):
+        raise
+    except pg_errors.UniqueViolation as exc:
+        constraint = getattr(getattr(exc, "diag", None), "constraint_name", None)
+        if constraint in {"uq_file_access_active_grant", "uq_access_policies_active"}:
+            raise ShareAlreadyExistsError(
+                "This file is already shared with that user."
+            ) from None
+        raise FileRepositoryError("Invalid file share metadata.") from None
+    except (
+        pg_errors.ForeignKeyViolation,
+        pg_errors.CheckViolation,
+        pg_errors.NotNullViolation,
+        pg_errors.DataError,
+    ):
+        raise FileRepositoryError("Invalid file share metadata.") from None
+    except (DatabaseConnectionError, psycopg.Error, RuntimeError):
+        raise FileRepositoryError("Unable to create file share.") from None
+
+    return ShareRecord(
+        file_access_id=access_row[0],
+        access_policy_id=policy_row[0],
+        file_id=fid,
+        recipient_user_id=rid,
+        permission="download",
+        key_version=owner_key_version,
+        granted_at=access_row[1],
     )

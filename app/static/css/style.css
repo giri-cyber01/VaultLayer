@@ -541,9 +541,9 @@ h1 {
 .files-table th,
 .files-table td {
     text-align: left;
-    padding: 0.85rem 0.75rem;
+    padding: 0.8rem 0.65rem;
     border-bottom: 1px solid var(--bg-surface-border);
-    vertical-align: middle;
+    vertical-align: top;
 }
 
 .files-table th {
@@ -571,14 +571,17 @@ h1 {
 
 .download-form {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.5rem;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.45rem;
+    min-width: 155px;
     margin: 0;
 }
 
-.download-form input[type="password"] {
-    width: 165px;
+.download-form input[type="password"],
+.share-form input[type="email"],
+.share-form input[type="password"] {
+    width: 100%;
     padding: 0.42rem 0.65rem;
     border-radius: 6px;
     border: 1px solid var(--bg-surface-border);
@@ -586,11 +589,37 @@ h1 {
     color: var(--text-primary);
     font-size: 0.84rem;
     outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.download-form input[type="password"]:focus {
+.download-form input[type="password"]:focus,
+.share-form input[type="email"]:focus,
+.share-form input[type="password"]:focus {
     border-color: var(--accent);
     box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+}
+
+.share-form {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.35rem;
+    min-width: 190px;
+    margin: 0;
+    padding: 0.65rem;
+    border-radius: 8px;
+    background: rgba(12, 19, 32, 0.45);
+    border: 1px solid var(--bg-surface-border);
+}
+
+.share-label {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.share-form button {
+    margin-top: 0.15rem;
 }
 
 .sr-only {
