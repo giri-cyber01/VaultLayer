@@ -41,7 +41,7 @@ class VaultLayerAppTests(unittest.TestCase):
         self.assertIn("Your Control.", body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
         self.assertEqual(response.headers.get("X-Frame-Options"), "DENY")
-        self.assertEqual(response.headers.get("Referrer-Policy"), "no-referrer")
+        self.assertEqual(response.headers.get("Referrer-Policy"), "same-origin")
         self.assertIsNone(response.headers.get("Strict-Transport-Security"))
 
     def test_health_endpoint_returns_200_and_valid_json(self) -> None:
@@ -148,7 +148,7 @@ class VaultLayerAppTests(unittest.TestCase):
         )
         self.assertEqual(https_resp.headers.get("X-Content-Type-Options"), "nosniff")
         self.assertEqual(https_resp.headers.get("X-Frame-Options"), "DENY")
-        self.assertEqual(https_resp.headers.get("Referrer-Policy"), "no-referrer")
+        self.assertEqual(https_resp.headers.get("Referrer-Policy"), "same-origin")
 
         # Verify ProxyFix rewrites WSGI environ fields on a real request call.
         probe_resp = client.get(

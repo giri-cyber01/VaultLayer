@@ -88,7 +88,7 @@ VaultLayer explores a practical, zero-cost architecture for multi-user encrypted
   - `ProductionConfig.validate()` enforces `SECRET_KEY` presence, `>= 32` characters, character diversity, placeholder rejection, and required `DATABASE_URL`.
   - `DEBUG = False`, `SESSION_COOKIE_SECURE = True`, `SESSION_COOKIE_HTTPONLY = True`, `SESSION_COOKIE_SAMESITE = "Lax"`, global `Flask-WTF` CSRF protection, and configurable `Flask-Limiter` rate limits across register, login, upload, download, share, and revoke endpoints (`REVOKE_RATE_LIMIT`).
   - Production-only `ProxyFix(x_for=1, x_proto=1, x_host=1)` and HTTPS-only `Strict-Transport-Security: max-age=31536000`.
-  - Baseline headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`) and sanitized error responses (`GET /health` returns only `{"status": "ok", "service": "VaultLayer"}`).
+  - Baseline headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`) and sanitized error responses (`GET /health` returns only `{"status": "ok", "service": "VaultLayer"}`).
 
 ---
 

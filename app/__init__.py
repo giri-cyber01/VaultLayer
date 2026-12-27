@@ -1,6 +1,8 @@
 """VaultLayer Flask application factory."""
 
-from flask import Flask, jsonify, render_template, request
+import logging
+
+from flask import Flask, current_app, jsonify, render_template, request
 from flask_wtf.csrf import CSRFError
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -9,6 +11,19 @@ from app.extensions import csrf, limiter
 from app.files.routes import files_bp
 from app.models.database import init_db
 from config import get_config
+
+
+logger = logging.getLogger(__name__)
+
+_CSRF_ERROR_CATEGORIES = {
+    "The CSRF token is missing.": "missing_form_token",
+    "The CSRF session token is missing.": "missing_session_token",
+    "The CSRF token has expired.": "token_expired",
+    "The CSRF token is invalid.": "invalid_token",
+    "The CSRF tokens do not match.": "token_mismatch",
+    "The referrer header is missing.": "missing_referrer",
+    "The referrer does not match the host.": "referrer_mismatch",
+}
 
 
 def create_app(config_name: str | None = None) -> Flask:
@@ -44,7 +59,9 @@ def register_security_headers(app: Flask) -> None:
     def add_security_headers(response):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        # Send Referer on same-origin HTTPS form POSTs (required by Flask-WTF's
+        # WTF_CSRF_SSL_STRICT check) while withholding it from cross-origin sites.
+        response.headers.setdefault("Referrer-Policy", "same-origin")
         if app.config.get("ENV_NAME") == "production" and request.is_secure:
             response.headers.setdefault(
                 "Strict-Transport-Security",
@@ -57,7 +74,20 @@ def register_error_handlers(app: Flask) -> None:
     """Return safe, generic HTTP error responses without internal details."""
 
     @app.errorhandler(CSRFError)
-    def handle_csrf_error(_exc: CSRFError):
+    def handle_csrf_error(exc: CSRFError):
+        category = _CSRF_ERROR_CATEGORIES.get(exc.description or "", "other")
+        session_cookie_name = current_app.config.get("SESSION_COOKIE_NAME", "session")
+        # Log only allowlisted category and boolean metadata — never tokens,
+        # cookies, referrer URLs, passwords, or SECRET_KEY.
+        logger.warning(
+            "CSRF validation failed: category=%s method=%s path=%s is_secure=%s has_session_cookie=%s has_referrer=%s",
+            category,
+            request.method,
+            request.path,
+            request.is_secure,
+            session_cookie_name in request.cookies,
+            bool(request.referrer),
+        )
         return (
             render_template(
                 "error.html",

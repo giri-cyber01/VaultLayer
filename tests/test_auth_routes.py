@@ -5,6 +5,8 @@ services so no test accounts are ever written to production Neon PostgreSQL.
 """
 
 from datetime import datetime, timedelta, timezone
+from http.cookies import SimpleCookie
+import os
 import re
 import unittest
 from unittest.mock import patch
@@ -647,6 +649,339 @@ class AuthRoutesTests(unittest.TestCase):
         self.assertIn("error=AuditRepositoryError", lo_joined)
         self.assertNotIn(str(self.user_id), lo_joined)
         self.assertNotIn(secret_db, lo_joined)
+
+
+class ProductionRegistrationCSRFTests(unittest.TestCase):
+    """Regression tests for production HTTPS/proxy CSRF, cookies, and key rotation."""
+
+    _SECRET_KEY_1 = "vL9kP2mQ7rT4wX8yZ1bN6cD3fH5jS0aE"
+    _SECRET_KEY_2 = "mK4qR8tW2yB6nD0fH3jL7pS1vX5zC9gU"
+    _FAKE_DATABASE_URL = "postgresql://user:pass@db.example.com/vaultlayer?sslmode=require"
+    _PROXY_HEADERS = {
+        "X-Forwarded-For": "203.0.113.42",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "vaultlayer.onrender.com",
+    }
+
+    def setUp(self) -> None:
+        self.user_id = uuid4()
+        self.created_at = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+        self.user_record = UserRecord(
+            id=self.user_id,
+            username="alice_01",
+            email="alice@example.com",
+            rsa_public_key="-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n",
+            storage_used_bytes=0,
+            storage_quota_bytes=DEFAULT_STORAGE_QUOTA_BYTES,
+            account_status="active",
+            created_at=self.created_at,
+        )
+        self.recovery_credential = "UniqueOneTimeRecoveryCredential-ProdTest-987654"
+        self.password = "Strong-Prod-Password!2026"
+
+    def _create_prod_app(self, secret_key: str):
+        with patch.dict(
+            os.environ,
+            {
+                "SECRET_KEY": secret_key,
+                "DATABASE_URL": self._FAKE_DATABASE_URL,
+            },
+            clear=False,
+        ):
+            return create_app("production")
+
+    def _get_register_session(self, client):
+        resp = client.get("/register", headers=self._PROXY_HEADERS)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("Referrer-Policy"), "same-origin")
+        self.assertEqual(
+            resp.headers.get("Strict-Transport-Security"),
+            "max-age=31536000",
+        )
+        self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
+
+        set_cookies = resp.headers.getlist("Set-Cookie")
+        self.assertTrue(set_cookies, "Expected Set-Cookie header on GET /register.")
+        parsed = SimpleCookie()
+        for header in set_cookies:
+            parsed.load(header)
+        self.assertIn("vaultlayer_session", parsed)
+        morsel = parsed["vaultlayer_session"]
+        self.assertTrue(morsel["secure"])
+        self.assertTrue(morsel["httponly"])
+        self.assertEqual(morsel["samesite"], "Lax")
+        self.assertEqual(morsel["path"], "/")
+        self.assertEqual(morsel["domain"], "")
+
+        token = _extract_csrf_token(resp.get_data(as_text=True))
+        cookie_value = morsel.value
+        return token, cookie_value
+
+    def _assert_log_sanitized(
+        self,
+        log_output: list[str],
+        *,
+        secrets_to_exclude: tuple[str, ...],
+    ) -> str:
+        joined = "\n".join(log_output)
+        for value in secrets_to_exclude:
+            if value:
+                self.assertNotIn(value, joined)
+        return joined
+
+    def test_get_register_generates_csrf_token_and_hardened_cookie_under_proxy_https(self) -> None:
+        prod_app = self._create_prod_app(self._SECRET_KEY_1)
+        client = prod_app.test_client(use_cookies=False)
+
+        token, cookie_value = self._get_register_session(client)
+        self.assertTrue(token)
+        self.assertTrue(cookie_value)
+        self.assertTrue(prod_app.config["WTF_CSRF_ENABLED"])
+        self.assertTrue(prod_app.config["WTF_CSRF_SSL_STRICT"])
+
+    def test_post_register_with_valid_session_token_and_same_origin_referrer_succeeds(self) -> None:
+        prod_app = self._create_prod_app(self._SECRET_KEY_1)
+        client = prod_app.test_client(use_cookies=False)
+        token, cookie_value = self._get_register_session(client)
+
+        reg_result = RegistrationResult(
+            user=self.user_record,
+            recovery_credential=self.recovery_credential,
+        )
+        headers = {
+            **self._PROXY_HEADERS,
+            "Cookie": f"vaultlayer_session={cookie_value}",
+            "Referer": "https://vaultlayer.onrender.com/register",
+        }
+        with patch("app.auth.routes.register_user", return_value=reg_result) as mock_reg:
+            resp = client.post(
+                "/register",
+                headers=headers,
+                data={
+                    "csrf_token": token,
+                    "username": "alice_01",
+                    "email": "alice@example.com",
+                    "password": self.password,
+                    "confirm_password": self.password,
+                },
+            )
+
+        mock_reg.assert_called_once_with(
+            username="alice_01",
+            email="alice@example.com",
+            password=self.password,
+        )
+        self.assertEqual(resp.status_code, 201)
+        self.assertIn(self.recovery_credential, resp.get_data(as_text=True))
+
+    def test_post_register_missing_csrf_token_rejected_and_logged_safely(self) -> None:
+        prod_app = self._create_prod_app(self._SECRET_KEY_1)
+        client = prod_app.test_client(use_cookies=False)
+        token, cookie_value = self._get_register_session(client)
+
+        headers = {
+            **self._PROXY_HEADERS,
+            "Cookie": f"vaultlayer_session={cookie_value}",
+            "Referer": "https://vaultlayer.onrender.com/register",
+        }
+        with (
+            patch("app.auth.routes.register_user") as mock_reg,
+            self.assertLogs("app", level="WARNING") as log_ctx,
+        ):
+            resp = client.post(
+                "/register",
+                headers=headers,
+                data={
+                    "username": "alice_01",
+                    "email": "alice@example.com",
+                    "password": self.password,
+                    "confirm_password": self.password,
+                },
+            )
+
+        mock_reg.assert_not_called()
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Invalid Request Token", resp.get_data(as_text=True))
+        joined = self._assert_log_sanitized(
+            log_ctx.output,
+            secrets_to_exclude=(token, cookie_value, self.password, self._SECRET_KEY_1),
+        )
+        self.assertIn("category=missing_form_token", joined)
+        self.assertIn("path=/register", joined)
+        self.assertIn("is_secure=True", joined)
+        self.assertIn("has_session_cookie=True", joined)
+        self.assertIn("has_referrer=True", joined)
+
+    def test_post_register_invalid_csrf_token_rejected_and_logged_safely(self) -> None:
+        prod_app = self._create_prod_app(self._SECRET_KEY_1)
+        client = prod_app.test_client(use_cookies=False)
+        token, cookie_value = self._get_register_session(client)
+        bad_token = "forged-or-corrupted-csrf-token"
+
+        headers = {
+            **self._PROXY_HEADERS,
+            "Cookie": f"vaultlayer_session={cookie_value}",
+            "Referer": "https://vaultlayer.onrender.com/register",
+        }
+        with (
+            patch("app.auth.routes.register_user") as mock_reg,
+            self.assertLogs("app", level="WARNING") as log_ctx,
+        ):
+            resp = client.post(
+                "/register",
+                headers=headers,
+                data={
+                    "csrf_token": bad_token,
+                    "username": "alice_01",
+                    "email": "alice@example.com",
+                    "password": self.password,
+                    "confirm_password": self.password,
+                },
+            )
+
+        mock_reg.assert_not_called()
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Invalid Request Token", resp.get_data(as_text=True))
+        joined = self._assert_log_sanitized(
+            log_ctx.output,
+            secrets_to_exclude=(token, bad_token, cookie_value, self.password, self._SECRET_KEY_1),
+        )
+        self.assertIn("category=invalid_token", joined)
+        self.assertIn("has_session_cookie=True", joined)
+        self.assertIn("has_referrer=True", joined)
+
+    def test_post_register_https_strict_referrer_checks_remain_enforced(self) -> None:
+        prod_app = self._create_prod_app(self._SECRET_KEY_1)
+        client = prod_app.test_client(use_cookies=False)
+        token, cookie_value = self._get_register_session(client)
+
+        cases = (
+            ("missing_referrer", None, "False"),
+            ("referrer_mismatch", "https://evil.example/register?secret=abc", "True"),
+        )
+        for expected_category, referrer, expected_has_referrer in cases:
+            with self.subTest(category=expected_category):
+                headers = {
+                    **self._PROXY_HEADERS,
+                    "Cookie": f"vaultlayer_session={cookie_value}",
+                }
+                if referrer is not None:
+                    headers["Referer"] = referrer
+                with (
+                    patch("app.auth.routes.register_user") as mock_reg,
+                    self.assertLogs("app", level="WARNING") as log_ctx,
+                ):
+                    resp = client.post(
+                        "/register",
+                        headers=headers,
+                        data={
+                            "csrf_token": token,
+                            "username": "alice_01",
+                            "email": "alice@example.com",
+                            "password": self.password,
+                            "confirm_password": self.password,
+                        },
+                    )
+                mock_reg.assert_not_called()
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("Invalid Request Token", resp.get_data(as_text=True))
+                joined = self._assert_log_sanitized(
+                    log_ctx.output,
+                    secrets_to_exclude=(
+                        token,
+                        cookie_value,
+                        self.password,
+                        self._SECRET_KEY_1,
+                        referrer or "",
+                        "evil.example",
+                    ),
+                )
+                self.assertIn(f"category={expected_category}", joined)
+                self.assertIn(f"has_referrer={expected_has_referrer}", joined)
+                self.assertIn("is_secure=True", joined)
+
+    def test_post_register_without_session_cookie_logs_missing_session_token(self) -> None:
+        prod_app = self._create_prod_app(self._SECRET_KEY_1)
+        get_client = prod_app.test_client(use_cookies=False)
+        token, cookie_value = self._get_register_session(get_client)
+
+        fresh_client = prod_app.test_client(use_cookies=False)
+        headers = {
+            **self._PROXY_HEADERS,
+            "Referer": "https://vaultlayer.onrender.com/register",
+        }
+        with (
+            patch("app.auth.routes.register_user") as mock_reg,
+            self.assertLogs("app", level="WARNING") as log_ctx,
+        ):
+            resp = fresh_client.post(
+                "/register",
+                headers=headers,
+                data={
+                    "csrf_token": token,
+                    "username": "alice_01",
+                    "email": "alice@example.com",
+                    "password": self.password,
+                    "confirm_password": self.password,
+                },
+            )
+
+        mock_reg.assert_not_called()
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Invalid Request Token", resp.get_data(as_text=True))
+        joined = self._assert_log_sanitized(
+            log_ctx.output,
+            secrets_to_exclude=(token, cookie_value, self.password, self._SECRET_KEY_1),
+        )
+        self.assertIn("category=missing_session_token", joined)
+        self.assertIn("has_session_cookie=False", joined)
+        self.assertIn("has_referrer=True", joined)
+
+    def test_post_register_after_secret_key_change_rejected_and_logged_safely(self) -> None:
+        app_old = self._create_prod_app(self._SECRET_KEY_1)
+        client_old = app_old.test_client(use_cookies=False)
+        token, cookie_value = self._get_register_session(client_old)
+
+        app_new = self._create_prod_app(self._SECRET_KEY_2)
+        client_new = app_new.test_client(use_cookies=False)
+        headers = {
+            **self._PROXY_HEADERS,
+            "Cookie": f"vaultlayer_session={cookie_value}",
+            "Referer": "https://vaultlayer.onrender.com/register",
+        }
+        with (
+            patch("app.auth.routes.register_user") as mock_reg,
+            self.assertLogs("app", level="WARNING") as log_ctx,
+        ):
+            resp = client_new.post(
+                "/register",
+                headers=headers,
+                data={
+                    "csrf_token": token,
+                    "username": "alice_01",
+                    "email": "alice@example.com",
+                    "password": self.password,
+                    "confirm_password": self.password,
+                },
+            )
+
+        mock_reg.assert_not_called()
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Invalid Request Token", resp.get_data(as_text=True))
+        joined = self._assert_log_sanitized(
+            log_ctx.output,
+            secrets_to_exclude=(
+                token,
+                cookie_value,
+                self.password,
+                self._SECRET_KEY_1,
+                self._SECRET_KEY_2,
+            ),
+        )
+        self.assertIn("category=missing_session_token", joined)
+        self.assertIn("has_session_cookie=True", joined)
+        self.assertIn("has_referrer=True", joined)
+        self.assertIn("is_secure=True", joined)
 
 
 if __name__ == "__main__":
