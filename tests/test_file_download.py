@@ -39,6 +39,7 @@ from app.files.download import (
     format_byte_size,
     get_dashboard_file_items,
 )
+from app.models.audit_repository import AuditRepositoryError
 from app.models.authentication_repository import AuthenticationRecord
 from app.models.file_repository import (
     OPAQUE_MIME_TYPE,
@@ -767,6 +768,7 @@ class FileDownloadRouteTests(unittest.TestCase):
                 "app.files.routes.get_dashboard_file_items",
                 return_value=[self.dashboard_item],
             ),
+            patch("app.files.routes.log_event") as mock_audit,
             self.assertNoLogs(level=logging.DEBUG),
         ):
             resp = self.client.post(
@@ -782,6 +784,12 @@ class FileDownloadRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(resp.status_code, 200)
+        mock_audit.assert_called_once_with(
+            action="file.download",
+            result="success",
+            actor_user_id=self.user_id,
+            file_id=self.file_id,
+        )
         self.assertEqual(resp.data, plaintext)
         self.assertEqual(resp.mimetype, OPAQUE_MIME_TYPE)
         self.assertIn("attachment", resp.headers.get("Content-Disposition", ""))
@@ -841,10 +849,13 @@ class FileDownloadRouteTests(unittest.TestCase):
                 400,
             )
 
-            # Not found / unauthorized -> 404
-            with patch(
-                "app.files.routes.download_encrypted_file",
-                side_effect=FileNotFoundOrDeniedError(GENERIC_NOT_FOUND_MESSAGE),
+            # Not found / unauthorized -> 404 (file_id MUST be None in audit log)
+            with (
+                patch(
+                    "app.files.routes.download_encrypted_file",
+                    side_effect=FileNotFoundOrDeniedError(GENERIC_NOT_FOUND_MESSAGE),
+                ),
+                patch("app.files.routes.log_event") as mock_denied_audit,
             ):
                 nf = self.client.post(
                     f"/files/{self.file_id}/download",
@@ -852,11 +863,20 @@ class FileDownloadRouteTests(unittest.TestCase):
                 )
             self.assertEqual(nf.status_code, 404)
             self.assertIn(GENERIC_NOT_FOUND_MESSAGE, nf.get_data(as_text=True))
+            mock_denied_audit.assert_called_once_with(
+                action="file.download",
+                result="denied",
+                actor_user_id=self.user_id,
+                file_id=None,
+            )
 
             # Wrong password -> 401
-            with patch(
-                "app.files.routes.download_encrypted_file",
-                side_effect=DownloadAuthenticationError(GENERIC_AUTH_ERROR_MESSAGE),
+            with (
+                patch(
+                    "app.files.routes.download_encrypted_file",
+                    side_effect=DownloadAuthenticationError(GENERIC_AUTH_ERROR_MESSAGE),
+                ),
+                patch("app.files.routes.log_event") as mock_auth_audit,
             ):
                 auth_fail = self.client.post(
                     f"/files/{self.file_id}/download",
@@ -864,17 +884,41 @@ class FileDownloadRouteTests(unittest.TestCase):
                 )
             self.assertEqual(auth_fail.status_code, 401)
             self.assertNotIn("wrong-password-secret", auth_fail.get_data(as_text=True))
+            mock_auth_audit.assert_called_once_with(
+                action="file.download",
+                result="failure",
+                actor_user_id=self.user_id,
+                file_id=str(self.file_id),
+            )
 
             # Integrity failure -> 502
-            with patch(
-                "app.files.routes.download_encrypted_file",
-                side_effect=DownloadIntegrityError(GENERIC_INTEGRITY_ERROR_MESSAGE),
+            with (
+                patch(
+                    "app.files.routes.download_encrypted_file",
+                    side_effect=DownloadIntegrityError(GENERIC_INTEGRITY_ERROR_MESSAGE),
+                ),
+                patch(
+                    "app.files.routes.log_event",
+                    side_effect=AuditRepositoryError("raw db secret"),
+                ) as mock_int_audit,
+                self.assertLogs("app.files.routes", level="WARNING") as int_log,
             ):
                 bad = self.client.post(
                     f"/files/{self.file_id}/download",
                     data={"csrf_token": csrf_token, "password": "pw"},
                 )
             self.assertEqual(bad.status_code, 502)
+            mock_int_audit.assert_called_once_with(
+                action="file.download",
+                result="failure",
+                actor_user_id=self.user_id,
+                file_id=str(self.file_id),
+            )
+            joined = "\n".join(int_log.output)
+            self.assertIn("action=file.download", joined)
+            self.assertIn("result=failure", joined)
+            self.assertIn("error=AuditRepositoryError", joined)
+            self.assertNotIn("raw db secret", joined)
 
             # 5th request hits 4/min download rate limit -> 429
             limited = self.client.post(

@@ -45,6 +45,7 @@ from app.crypto.private_key_protection import (
     SCRYPT_SALT_BYTES,
     encrypt_private_key,
 )
+from app.models.audit_repository import AuditRepositoryError, log_event
 from app.models.database import DatabaseConnectionError, db_connection
 from app.models.recovery_repository import (
     ActiveRecoveryRecordExistsError,
@@ -240,6 +241,13 @@ def register_user(
                         recovery_code_hash,
                         conn=active_conn,
                     )
+                    log_event(
+                        action="auth.register",
+                        result="success",
+                        actor_user_id=user.id,
+                        file_id=None,
+                        conn=active_conn,
+                    )
         except UserAlreadyExistsError:
             raise RegistrationConflictError(
                 "An account with that username or email already exists."
@@ -249,6 +257,7 @@ def register_user(
             DuplicateRecoveryHashError,
             RecoveryRepositoryError,
             UserRepositoryError,
+            AuditRepositoryError,
             DatabaseConnectionError,
             psycopg.Error,
             ValueError,

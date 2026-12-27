@@ -111,10 +111,16 @@ Stores encoded salted slow password-hash representations of each user's single-u
    - Unwrap the DEK in memory with the sharer's RSA private key, then re-wrap that same DEK with the recipient's `rsa_public_key`.
    - Insert `'active'` rows into `file_access` (recipient's wrapped DEK) and `access_policies` (specific least-privilege permission(s), e.g., `'download'`).
    - *No duplicate ciphertext blob is uploaded to Neon Object Storage.*
-3. **Revoke access:**
-   - Mark the recipient's `access_policies` and `file_access` rows `'revoked'` and set `revoked_at = NOW()`.
-   - Server-side authorization immediately blocks future requests.
-   - **Cryptographic note:** Because a previously authorized recipient could have cached the DEK or plaintext earlier, true post-revocation cryptographic separation requires rotating the file to a new DEK (`key_version + 1`), re-encrypting the blob, and issuing wrapped DEKs only to remaining authorized users.
+3. **Revoke access & DEK rotation (`revoke_file_share` / `rotate_file_key_and_revoke_recipient`):**
+   - Confirm active ownership and load the current file + active `file_access` snapshot (owner + all active recipients with public keys).
+   - Reject missing/non-owner (`404`), self-revocation/non-shared target (`400`), or already-revoked grant (`409`).
+   - Unlock the owner's `RSA-2048` private key in memory, fetch the old blob, verify size + SHA-256 digest, unwrap `old_dek`, and decrypt/authenticate filename and content.
+   - Generate a fresh 32-byte `new_dek` (distinct from `old_dek`), re-encrypt both filename and content with fresh distinct 12-byte nonces, verify `encrypted_size_bytes` is unchanged (preserving exact quota accounting), and re-wrap `new_dek` for the owner and every remaining active recipient (`key_version + 1`).
+   - **Staged S3 replacement (failure recovery):** Upload the newly encrypted blob to a brand-new unique object key (`blobs/<owner_uuid>/<file_uuid>.v<new_ver>.<rand>.bin`), leaving the original blob untouched.
+   - Inside one PostgreSQL transaction, lock `files`, active `file_access`, and active `access_policies` rows with `FOR UPDATE`; verify `object_key`, `file_hash`, exact active recipient set, and `key_version` have not drifted (aborting with `ConcurrentFileModificationError` on concurrent shares/rotations/revocations).
+   - Update `files` to the new key, hash, and filename envelope; mark the target recipient's `file_access` row `'revoked'` (`revoked_at = GREATEST(NOW(), granted_at)`) and non-owner `access_policies` rows `'revoked'`; update remaining active wrapped DEKs to `key_version + 1`; and atomically append `share.revoke` / `success` in `audit_logs` (no recipient email, username, or ID).
+   - **Failure recovery & cleanup:** If DB commit fails, roll back and best-effort delete the staged **new** object key so the original encrypted object remains authoritative. Only **after** DB commit succeeds, best-effort delete the superseded **old** object key (a hard crash or failed old-blob delete leaves an unreferenced object requiring future orphan-sweep cleanup).
+   - **Honest limitation:** Revocation prevents the revoked recipient from accessing or decrypting the newly rotated file, **but** previously downloaded plaintext copies or previously cached old DEKs/blobs cannot be remotely erased.
 
 ---
 
@@ -135,12 +141,34 @@ Two independent envelopes in `users` protect the same `RSA-2048` private key:
 
 ## 6. How Audit Logs Are Linked (Hash Chain)
 
-The application is designed to append new rows to `audit_logs` rather than update or delete historical rows. Each row links to its predecessor using SHA-256 hash chaining:
+Implemented in [app/models/audit_repository.py](file:///c:/Users/Alpha/OneDrive/Desktop/VaultLayer/app/models/audit_repository.py) (`log_event()`, `fetch_audit_logs()`, `verify_audit_chain()`). The application exposes append-only inserts plus read-only query/verification helpers — no `UPDATE` or `DELETE` operations on `audit_logs`.
 
-1. **Genesis row:** The first entry has `previous_hash = NULL`.
-2. **Subsequent rows:** Each new entry sets `previous_hash` to the immediately preceding entry's `entry_hash`.
-3. **Digest calculation (in application code, inside a serialized transaction/lock):**
-   `entry_hash = SHA-256(canonical_json({previous_hash, actor_user_id, file_id, action, result, timestamp}))`
-4. **Tamper evidence:** Modifying a row's fields, deleting an interior row, or reordering rows breaks the `entry_hash` or `previous_hash` link during verification. Database constraints (`uq_audit_logs_previous_hash` and `uq_audit_logs_single_genesis`) help prevent accidental chain forks and duplicate genesis entries.
-5. **Security limitation (honest boundary):** This schema does **not** make database tampering impossible. A sufficiently privileged database administrator (or anyone with full write access to PostgreSQL) can still delete, alter, or rewrite the entire chain from the genesis row forward so that all hashes remain internally consistent. Stronger tamper protection requires externally stored signed checkpoints or independently protected (e.g., write-once external) audit records.
-6. **Free-tier retention note (Neon 1 GB limit):** Audit logs grow over time. When pruning very old entries to stay well under Neon's 1 GB storage cap, record the pruned cutoff's `entry_hash` as an external checkpoint so verification remains valid for retained entries.
+1. **Approved events & results:**
+   - Actions: `auth.register`, `auth.login`, `auth.logout`, `file.upload`, `file.download`, `share.grant`, `share.revoke`.
+   - Results: `success`, `failure`, `denied`.
+   - `recovery.use` is reserved for future recovery UI/service implementation.
+2. **Canonical SHA-256 hash format:**
+   - Genesis row: `previous_hash = null`.
+   - Subsequent rows: `previous_hash` equals the unique unreferenced chain head's `entry_hash`.
+   - Exact hashed keys (UTF-8 encoded via `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=True)`):
+     `{"action", "actor_user_id", "file_id", "previous_hash", "result", "timestamp"}`
+   - `entry_hash` is the lowercase 64-char SHA-256 hex digest.
+3. **UTC timestamp normalization:**
+   - Writers generate timezone-aware UTC `datetime` values in Python and pass them explicitly into `INSERT` (never relying on `DEFAULT NOW()`).
+   - Both write and read normalization reject naive timestamps and format UTC with fixed six-digit microseconds: `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
+4. **Advisory locking & chain-head lookup:**
+   - Concurrent appends are serialized inside the transaction via `SELECT pg_advisory_xact_lock(0x564C415544495431)` (ASCII `"VLAUDIT1"`, distinct from `GLOBAL_QUOTA_ADVISORY_LOCK_ID`).
+   - When both locks are held in one transaction (e.g., `file.upload` success), always acquire **quota lock → audit lock**.
+   - The writer locates the chain head via `WHERE NOT EXISTS (SELECT 1 FROM audit_logs b WHERE b.previous_hash = a.entry_hash) LIMIT 2` (immune to identical timestamps and clock skew) and rejects multiple heads or a zero-head non-empty table instead of appending onto a broken chain.
+5. **Transaction & failure-handling policy:**
+   - **Atomic (fail-closed):** `auth.register`, `file.upload`, and `share.grant` `success` events run inside the same transaction as the database mutation (`conn=active_conn`). An audit failure rolls back the mutation (and triggers compensating S3 blob cleanup on upload).
+   - **Separate transaction (non-blocking + sanitized warning):** `auth.login` (`success`/`failure`), `auth.logout` (`success`), `file.download` (`success`/`failure`/`denied`), and `failure`/`denied` paths for `register`/`upload`/`share` commit in their own short transaction so failed-operation rows survive rollbacks. Audit write failures emit a sanitized warning containing only `action`, `result`, and exception class name.
+6. **Data minimization:**
+   - Never records passwords, hashes, private keys, recovery credentials, DEKs, wrapped DEKs, email addresses, usernames, plaintext filenames, file contents, MIME types, object keys, recipient IDs (no target-user column in v1), or raw DB errors.
+   - Nonexistent/unauthorized file accesses record `file_id = None` to avoid FK errors and existence leaks.
+7. **Chain verification (`verify_audit_chain()`):**
+   - Walks strictly by `previous_hash` links from genesis (not timestamp order alone) and reports `empty`, `missing_genesis`, `multiple_genesis`, `fork_detected`, `broken_link`, `cycle_detected`, `hash_mismatch`, or `orphan_row`.
+   - `fetch_audit_logs()` uses parameterized optional filters (`actor_user_id`, `file_id`, `action`, `result`), explicit columns, newest-first ordering (`ORDER BY timestamp DESC, id DESC`), and bounded limits (`1..500`).
+8. **Security limitations (honest boundary):**
+   - **`ON DELETE SET NULL` interaction:** Deleting a referenced user or file mutates `actor_user_id` or `file_id` to `NULL` on existing rows, which immediately triggers `hash_mismatch` in `verify_audit_chain()`. A future migration (`hash_version`, immutable non-FK ref columns) is required to preserve chain validity across deletions.
+   - **Privileged DBA / no external tamper-proofing:** A sufficiently privileged database administrator can still alter, delete, or rewrite the entire chain from genesis so all hashes stay internally consistent. Stronger tamper evidence requires externally stored signed checkpoints (also required when pruning old entries for Neon's 1 GB storage limit).

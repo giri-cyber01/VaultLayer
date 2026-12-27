@@ -27,6 +27,7 @@ from app.crypto.private_key_protection import (
     SCRYPT_SALT_BYTES,
     decrypt_private_key,
 )
+from app.models.audit_repository import AuditRepositoryError
 from app.models.database import DatabaseConnectionError
 from app.models.recovery_repository import (
     ActiveRecoveryRecordExistsError,
@@ -149,6 +150,7 @@ class RegistrationServiceTests(unittest.TestCase):
                 "app.auth.registration.create_recovery_record",
                 side_effect=self._fake_create_recovery(captured),
             ) as mock_rec,
+            patch("app.auth.registration.log_event") as mock_audit,
         ):
             result = register_user(
                 username=self.username,
@@ -158,6 +160,13 @@ class RegistrationServiceTests(unittest.TestCase):
 
         mock_user.assert_called_once()
         mock_rec.assert_called_once()
+        mock_audit.assert_called_once_with(
+            action="auth.register",
+            result="success",
+            actor_user_id=self.user_id,
+            file_id=None,
+            conn=fake_conn,
+        )
 
         # Both repositories shared the EXACT same connection inside one outer tx.
         user_kwargs = captured["user_kwargs"]
@@ -225,6 +234,7 @@ class RegistrationServiceTests(unittest.TestCase):
                 "app.auth.registration.create_recovery_record",
                 side_effect=self._fake_create_recovery(captured),
             ),
+            patch("app.auth.registration.log_event") as mock_audit,
         ):
             register_user(
                 username=self.username,
@@ -234,6 +244,13 @@ class RegistrationServiceTests(unittest.TestCase):
             )
 
         mock_open.assert_not_called()
+        mock_audit.assert_called_once_with(
+            action="auth.register",
+            result="success",
+            actor_user_id=self.user_id,
+            file_id=None,
+            conn=caller_conn,
+        )
         self.assertIs(captured["user_kwargs"]["conn"], caller_conn)
         self.assertIs(captured["recovery_args"]["conn"], caller_conn)
         self.assertEqual(caller_conn.outer_commits, 1)
@@ -258,6 +275,7 @@ class RegistrationServiceTests(unittest.TestCase):
                         "app.auth.registration.create_recovery_record",
                         side_effect=exc,
                     ),
+                    patch("app.auth.registration.log_event") as mock_audit,
                 ):
                     with self.assertRaises(RegistrationError) as ctx:
                         register_user(
@@ -265,6 +283,7 @@ class RegistrationServiceTests(unittest.TestCase):
                             email=self.email,
                             password=self.password,
                         )
+                mock_audit.assert_not_called()
                 self.assertNotIsInstance(ctx.exception, RegistrationConflictError)
                 self.assertNotIn("secret", str(ctx.exception))
                 self.assertIsNone(ctx.exception.__cause__)
@@ -370,6 +389,7 @@ class RegistrationServiceTests(unittest.TestCase):
                 "app.auth.registration.create_recovery_record",
                 side_effect=self._fake_create_recovery(captured),
             ),
+            patch("app.auth.registration.log_event"),
         ):
             result = register_user(
                 username=self.username,
@@ -394,6 +414,7 @@ class RegistrationServiceTests(unittest.TestCase):
                 "app.auth.registration.create_recovery_record",
                 side_effect=self._fake_create_recovery(captured),
             ),
+            patch("app.auth.registration.log_event"),
         ):
             result = register_user(
                 username=self.username,
@@ -476,6 +497,37 @@ class RegistrationServiceTests(unittest.TestCase):
                     )
             self.assertEqual(fake_conn.outer_rollbacks, 1)
             self.assertTrue(fake_conn.closed)
+
+    def test_audit_log_failure_rolls_back_registration_transaction(self) -> None:
+        captured: dict = {}
+        fake_conn = _FakeConnection()
+        with (
+            self._patch_managed_conn(fake_conn),
+            patch(
+                "app.auth.registration.create_user",
+                side_effect=self._fake_create_user(captured),
+            ),
+            patch(
+                "app.auth.registration.create_recovery_record",
+                side_effect=self._fake_create_recovery(captured),
+            ),
+            patch(
+                "app.auth.registration.log_event",
+                side_effect=AuditRepositoryError("raw audit db secret"),
+            ),
+        ):
+            with self.assertRaises(RegistrationError) as ctx:
+                register_user(
+                    username=self.username,
+                    email=self.email,
+                    password=self.password,
+                )
+
+        self.assertNotIn("raw audit db secret", str(ctx.exception))
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertEqual(fake_conn.outer_rollbacks, 1)
+        self.assertEqual(fake_conn.outer_commits, 0)
+        self.assertTrue(fake_conn.closed)
 
 
 if __name__ == "__main__":

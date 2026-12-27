@@ -205,6 +205,17 @@ h1 {
     color: var(--cyan);
 }
 
+.btn-danger {
+    background: var(--error-soft);
+    color: var(--error-text);
+    border-color: var(--error-border);
+}
+
+.btn-danger:hover {
+    background: rgba(239, 68, 68, 0.22);
+    border-color: rgba(239, 68, 68, 0.55);
+}
+
 .notice-banner {
     display: flex;
     align-items: flex-start;
@@ -612,13 +623,46 @@ h1 {
     border: 1px solid var(--bg-surface-border);
 }
 
+.revoke-form {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.35rem;
+    min-width: 190px;
+    margin: 0.55rem 0 0;
+    padding: 0.65rem;
+    border-radius: 8px;
+    background: rgba(239, 68, 68, 0.06);
+    border: 1px solid var(--error-border);
+}
+
+.revoke-form input[type="email"],
+.revoke-form input[type="password"] {
+    width: 100%;
+    padding: 0.42rem 0.65rem;
+    border-radius: 6px;
+    border: 1px solid var(--bg-surface-border);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 0.84rem;
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.revoke-form input[type="email"]:focus,
+.revoke-form input[type="password"]:focus {
+    border-color: var(--error-border);
+    box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.18);
+}
+
 .share-label {
     font-size: 0.72rem;
     font-weight: 600;
     color: var(--text-secondary);
 }
 
-.share-form button {
+.share-form button,
+.revoke-form button {
     margin-top: 0.15rem;
 }
 

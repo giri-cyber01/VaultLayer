@@ -128,6 +128,20 @@
                     </div>
                     {% endif %}
 
+                    {% if revoke_error %}
+                    <div class="alert alert-error" role="alert">
+                        {{ revoke_error }}
+                    </div>
+                    {% endif %}
+
+                    {% if revoke_success %}
+                    <div class="alert alert-success" role="status">
+                        Access revoked and encryption key rotated successfully (ID:
+                        <code>{{ revoke_success.file_id }}</code>,
+                        key version: {{ revoke_success.new_key_version }}).
+                    </div>
+                    {% endif %}
+
                     {% if files_error %}
                     <div class="alert alert-error" role="alert">
                         {{ files_error }}
@@ -210,6 +224,32 @@
                                                 required
                                             >
                                             <button type="submit" class="btn btn-primary btn-sm">Share File</button>
+                                        </form>
+                                        <form
+                                            method="post"
+                                            action="{{ url_for('files.revoke_file', file_id=item.id) }}"
+                                            class="revoke-form"
+                                        >
+                                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                            <label class="share-label" for="revoke-email-{{ item.id }}">Revoke recipient email</label>
+                                            <input
+                                                id="revoke-email-{{ item.id }}"
+                                                name="recipient_email"
+                                                type="email"
+                                                placeholder="recipient@example.com"
+                                                autocomplete="off"
+                                                required
+                                            >
+                                            <label class="share-label" for="revoke-pw-{{ item.id }}">Your password</label>
+                                            <input
+                                                id="revoke-pw-{{ item.id }}"
+                                                name="owner_password"
+                                                type="password"
+                                                placeholder="Confirm your password"
+                                                autocomplete="current-password"
+                                                required
+                                            >
+                                            <button type="submit" class="btn btn-danger btn-sm">Revoke Access</button>
                                         </form>
                                         {% else %}
                                         <span class="file-sub">Shared access only</span>

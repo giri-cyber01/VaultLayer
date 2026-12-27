@@ -24,6 +24,7 @@ from app.auth.registration import (
     RegistrationResult,
     RegistrationValidationError,
 )
+from app.models.audit_repository import AuditRepositoryError
 from app.models.user_repository import DEFAULT_STORAGE_QUOTA_BYTES, UserRecord
 
 
@@ -86,7 +87,10 @@ class AuthRoutesTests(unittest.TestCase):
             user=self.user_record,
             recovery_credential=self.recovery_credential,
         )
-        with patch("app.auth.routes.register_user", return_value=reg_result) as mock_reg:
+        with (
+            patch("app.auth.routes.register_user", return_value=reg_result) as mock_reg,
+            patch("app.auth.routes.log_event") as mock_audit,
+        ):
             resp = self.client.post(
                 "/register",
                 data={
@@ -103,6 +107,8 @@ class AuthRoutesTests(unittest.TestCase):
             email="alice@example.com",
             password="Strong-Password!2026",
         )
+        # Success audit write happens atomically inside register_user(), never duplicated in route.
+        mock_audit.assert_not_called()
         self.assertEqual(resp.status_code, 201)
         self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
         body = resp.get_data(as_text=True)
@@ -169,9 +175,12 @@ class AuthRoutesTests(unittest.TestCase):
         self.assertIn("Email address format is invalid.", resp.get_data(as_text=True))
 
         # Conflict error
-        with patch(
-            "app.auth.routes.register_user",
-            side_effect=RegistrationConflictError("exists"),
+        with (
+            patch(
+                "app.auth.routes.register_user",
+                side_effect=RegistrationConflictError("exists"),
+            ),
+            patch("app.auth.routes.log_event") as mock_conflict_audit,
         ):
             resp = self.client.post(
                 "/register",
@@ -184,11 +193,20 @@ class AuthRoutesTests(unittest.TestCase):
                 },
             )
         self.assertEqual(resp.status_code, 409)
+        mock_conflict_audit.assert_called_once_with(
+            action="auth.register",
+            result="failure",
+            actor_user_id=None,
+            file_id=None,
+        )
 
         # Generic backend failure
-        with patch(
-            "app.auth.routes.register_user",
-            side_effect=RegistrationError("db detail"),
+        with (
+            patch(
+                "app.auth.routes.register_user",
+                side_effect=RegistrationError("db detail"),
+            ),
+            patch("app.auth.routes.log_event") as mock_err_audit,
         ):
             resp = self.client.post(
                 "/register",
@@ -202,6 +220,12 @@ class AuthRoutesTests(unittest.TestCase):
             )
         self.assertEqual(resp.status_code, 503)
         self.assertNotIn("db detail", resp.get_data(as_text=True))
+        mock_err_audit.assert_called_once_with(
+            action="auth.register",
+            result="failure",
+            actor_user_id=None,
+            file_id=None,
+        )
 
     def test_login_page_loads_with_csrf_and_no_store(self) -> None:
         resp = self.client.get("/login")
@@ -217,7 +241,10 @@ class AuthRoutesTests(unittest.TestCase):
             user=self.auth_user,
             private_key_pem=self.fake_private_key_pem,
         )
-        with patch("app.auth.routes.authenticate_user", return_value=auth_result):
+        with (
+            patch("app.auth.routes.authenticate_user", return_value=auth_result),
+            patch("app.auth.routes.log_event") as mock_audit,
+        ):
             resp = self.client.post(
                 "/login",
                 data={
@@ -230,6 +257,12 @@ class AuthRoutesTests(unittest.TestCase):
 
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(resp.headers["Location"], "/dashboard")
+        mock_audit.assert_called_once_with(
+            action="auth.login",
+            result="success",
+            actor_user_id=self.user_id,
+            file_id=None,
+        )
 
         # Verify session contains ONLY minimal identity info — never keys or hashes.
         with self.client.session_transaction() as sess:
@@ -264,9 +297,12 @@ class AuthRoutesTests(unittest.TestCase):
 
     def test_login_incorrect_credentials_and_backend_error(self) -> None:
         token = self._get_csrf("/login")
-        with patch(
-            "app.auth.routes.authenticate_user",
-            side_effect=InvalidCredentialsError(GENERIC_AUTH_FAILURE_MESSAGE),
+        with (
+            patch(
+                "app.auth.routes.authenticate_user",
+                side_effect=InvalidCredentialsError(GENERIC_AUTH_FAILURE_MESSAGE),
+            ),
+            patch("app.auth.routes.log_event") as mock_fail_audit,
         ):
             resp = self.client.post(
                 "/login",
@@ -280,10 +316,19 @@ class AuthRoutesTests(unittest.TestCase):
         body = resp.get_data(as_text=True)
         self.assertIn(GENERIC_AUTH_FAILURE_MESSAGE, body)
         self.assertNotIn("wrong-password", body)
+        mock_fail_audit.assert_called_once_with(
+            action="auth.login",
+            result="failure",
+            actor_user_id=None,
+            file_id=None,
+        )
 
-        with patch(
-            "app.auth.routes.authenticate_user",
-            side_effect=AuthenticationError("internal failure"),
+        with (
+            patch(
+                "app.auth.routes.authenticate_user",
+                side_effect=AuthenticationError("internal failure"),
+            ),
+            patch("app.auth.routes.log_event") as mock_err_audit,
         ):
             resp = self.client.post(
                 "/login",
@@ -295,6 +340,12 @@ class AuthRoutesTests(unittest.TestCase):
             )
         self.assertEqual(resp.status_code, 503)
         self.assertNotIn("internal failure", resp.get_data(as_text=True))
+        mock_err_audit.assert_called_once_with(
+            action="auth.login",
+            result="failure",
+            actor_user_id=None,
+            file_id=None,
+        )
 
     def test_dashboard_requires_authentication(self) -> None:
         resp = self.client.get("/dashboard", follow_redirects=False)
@@ -311,7 +362,10 @@ class AuthRoutesTests(unittest.TestCase):
             user=self.auth_user,
             private_key_pem=self.fake_private_key_pem,
         )
-        with patch("app.auth.routes.authenticate_user", return_value=auth_result):
+        with (
+            patch("app.auth.routes.authenticate_user", return_value=auth_result),
+            patch("app.auth.routes.log_event"),
+        ):
             self.client.post(
                 "/login",
                 data={
@@ -322,13 +376,20 @@ class AuthRoutesTests(unittest.TestCase):
             )
 
         dash_token = self._get_csrf("/dashboard")
-        resp = self.client.post(
-            "/logout",
-            data={"csrf_token": dash_token},
-            follow_redirects=False,
-        )
+        with patch("app.auth.routes.log_event") as mock_logout_audit:
+            resp = self.client.post(
+                "/logout",
+                data={"csrf_token": dash_token},
+                follow_redirects=False,
+            )
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(resp.headers["Location"], "/login")
+        mock_logout_audit.assert_called_once_with(
+            action="auth.logout",
+            result="success",
+            actor_user_id=str(self.user_id),
+            file_id=None,
+        )
 
         with self.client.session_transaction() as sess:
             self.assertNotIn("user_id", sess)
@@ -352,9 +413,12 @@ class AuthRoutesTests(unittest.TestCase):
         self.app.config["REGISTER_RATE_LIMIT"] = "2 per minute"
 
         login_token = self._get_csrf("/login")
-        with patch(
-            "app.auth.routes.authenticate_user",
-            side_effect=InvalidCredentialsError(GENERIC_AUTH_FAILURE_MESSAGE),
+        with (
+            patch(
+                "app.auth.routes.authenticate_user",
+                side_effect=InvalidCredentialsError(GENERIC_AUTH_FAILURE_MESSAGE),
+            ),
+            patch("app.auth.routes.log_event"),
         ):
             self.assertEqual(
                 self.client.post(
@@ -412,6 +476,177 @@ class AuthRoutesTests(unittest.TestCase):
         health = self.client.get("/health")
         self.assertEqual(health.status_code, 200)
         self.assertEqual(health.get_json(), {"status": "ok", "service": "VaultLayer"})
+
+    def test_auth_audit_skips_form_errors_and_anonymous_logout(self) -> None:
+        reg_token = self._get_csrf("/register")
+        with (
+            patch("app.auth.routes.register_user") as mock_reg,
+            patch("app.auth.routes.log_event") as mock_audit,
+        ):
+            self.assertEqual(
+                self.client.post(
+                    "/register",
+                    data={"csrf_token": reg_token, "username": "alice_01"},
+                ).status_code,
+                400,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/register",
+                    data={
+                        "csrf_token": reg_token,
+                        "username": "alice_01",
+                        "email": "alice@example.com",
+                        "password": "pw1",
+                        "confirm_password": "pw2",
+                    },
+                ).status_code,
+                400,
+            )
+            mock_reg.assert_not_called()
+            mock_audit.assert_not_called()
+
+        with (
+            patch(
+                "app.auth.routes.register_user",
+                side_effect=RegistrationValidationError("bad format"),
+            ),
+            patch("app.auth.routes.log_event") as mock_val_audit,
+        ):
+            self.assertEqual(
+                self.client.post(
+                    "/register",
+                    data={
+                        "csrf_token": reg_token,
+                        "username": "alice_01",
+                        "email": "bad-email",
+                        "password": "pw1",
+                        "confirm_password": "pw1",
+                    },
+                ).status_code,
+                400,
+            )
+            mock_val_audit.assert_not_called()
+
+        login_token = self._get_csrf("/login")
+        with patch("app.auth.routes.log_event") as mock_login_empty_audit:
+            self.assertEqual(
+                self.client.post(
+                    "/login",
+                    data={"csrf_token": login_token, "email": "", "password": ""},
+                ).status_code,
+                400,
+            )
+            mock_login_empty_audit.assert_not_called()
+
+        with patch("app.auth.routes.log_event") as mock_anon_logout_audit:
+            resp = self.client.post(
+                "/logout",
+                data={"csrf_token": login_token},
+                follow_redirects=False,
+            )
+            self.assertEqual(resp.status_code, 302)
+            mock_anon_logout_audit.assert_not_called()
+
+    def test_auth_audit_write_failure_logs_sanitized_warning_and_preserves_response(self) -> None:
+        secret_email = "secret-user@example.com"
+        secret_pw = "Super-Secret-Password!2026"
+        secret_db = "postgresql://user:db-pass@neon.internal/db"
+
+        # Failed login audit failure -> warning has only action/result/error class, 401 preserved.
+        login_token = self._get_csrf("/login")
+        with (
+            patch(
+                "app.auth.routes.authenticate_user",
+                side_effect=InvalidCredentialsError(GENERIC_AUTH_FAILURE_MESSAGE),
+            ),
+            patch(
+                "app.auth.routes.log_event",
+                side_effect=AuditRepositoryError(secret_db),
+            ) as mock_audit,
+            self.assertLogs("app.auth.routes", level="WARNING") as log_ctx,
+        ):
+            resp = self.client.post(
+                "/login",
+                data={
+                    "csrf_token": login_token,
+                    "email": secret_email,
+                    "password": secret_pw,
+                },
+            )
+        self.assertEqual(resp.status_code, 401)
+        mock_audit.assert_called_once_with(
+            action="auth.login",
+            result="failure",
+            actor_user_id=None,
+            file_id=None,
+        )
+        joined = "\n".join(log_ctx.output)
+        self.assertIn("action=auth.login", joined)
+        self.assertIn("result=failure", joined)
+        self.assertIn("error=AuditRepositoryError", joined)
+        self.assertNotIn(secret_email, joined)
+        self.assertNotIn(secret_pw, joined)
+        self.assertNotIn(secret_db, joined)
+        self.assertNotIn("db-pass", joined)
+
+        # Successful login audit failure -> warning emitted, login redirect still succeeds.
+        auth_result = AuthenticationResult(
+            user=self.auth_user,
+            private_key_pem=self.fake_private_key_pem,
+        )
+        with (
+            patch("app.auth.routes.authenticate_user", return_value=auth_result),
+            patch(
+                "app.auth.routes.log_event",
+                side_effect=AuditRepositoryError(secret_db),
+            ),
+            self.assertLogs("app.auth.routes", level="WARNING") as login_log,
+        ):
+            ok_resp = self.client.post(
+                "/login",
+                data={
+                    "csrf_token": login_token,
+                    "email": "alice@example.com",
+                    "password": secret_pw,
+                },
+                follow_redirects=False,
+            )
+        self.assertEqual(ok_resp.status_code, 302)
+        self.assertEqual(ok_resp.headers["Location"], "/dashboard")
+        login_joined = "\n".join(login_log.output)
+        self.assertIn("action=auth.login", login_joined)
+        self.assertIn("result=success", login_joined)
+        self.assertIn("error=AuditRepositoryError", login_joined)
+        self.assertNotIn("alice@example.com", login_joined)
+        self.assertNotIn(secret_pw, login_joined)
+        self.assertNotIn("FAKE-SECRET-KEY", login_joined)
+        self.assertNotIn(secret_db, login_joined)
+
+        # Logout audit failure -> warning emitted, session still cleared and redirect preserved.
+        dash_token = self._get_csrf("/dashboard")
+        with (
+            patch(
+                "app.auth.routes.log_event",
+                side_effect=AuditRepositoryError(secret_db),
+            ),
+            self.assertLogs("app.auth.routes", level="WARNING") as lo_log,
+        ):
+            lo_resp = self.client.post(
+                "/logout",
+                data={"csrf_token": dash_token},
+                follow_redirects=False,
+            )
+        self.assertEqual(lo_resp.status_code, 302)
+        self.assertEqual(lo_resp.headers["Location"], "/login")
+        with self.client.session_transaction() as sess:
+            self.assertNotIn("user_id", sess)
+        lo_joined = "\n".join(lo_log.output)
+        self.assertIn("action=auth.logout", lo_joined)
+        self.assertIn("result=success", lo_joined)
+        self.assertIn("error=AuditRepositoryError", lo_joined)
+        self.assertNotIn(str(self.user_id), lo_joined)
+        self.assertNotIn(secret_db, lo_joined)
 
 
 if __name__ == "__main__":

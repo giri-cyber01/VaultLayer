@@ -86,6 +86,7 @@ class BaseConfig:
     UPLOAD_RATE_LIMIT = os.environ.get("UPLOAD_RATE_LIMIT", "10 per minute;30 per hour")
     DOWNLOAD_RATE_LIMIT = os.environ.get("DOWNLOAD_RATE_LIMIT", "10 per minute;30 per hour")
     SHARE_RATE_LIMIT = os.environ.get("SHARE_RATE_LIMIT", "10 per minute;30 per hour")
+    REVOKE_RATE_LIMIT = os.environ.get("REVOKE_RATE_LIMIT", "10 per minute;30 per hour")
 
     DEBUG = False
     TESTING = False

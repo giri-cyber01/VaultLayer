@@ -16,6 +16,7 @@ Security rules:
 from collections.abc import Callable
 from functools import wraps
 import hmac
+import logging
 
 from flask import (
     Blueprint,
@@ -42,10 +43,36 @@ from app.auth.registration import (
 )
 from app.extensions import limiter
 from app.files.download import get_dashboard_file_items
+from app.models.audit_repository import AuditRepositoryError, log_event
 from app.models.file_repository import FileRepositoryError
 
 
+logger = logging.getLogger(__name__)
 auth_bp = Blueprint("auth", __name__)
+
+
+def _safe_log_auth_event(
+    *,
+    action: str,
+    result: str,
+    actor_user_id: object = None,
+) -> None:
+    """Append an auth audit event in its own transaction without failing routes."""
+    try:
+        log_event(
+            action=action,
+            result=result,
+            actor_user_id=actor_user_id,  # type: ignore[arg-type]
+            file_id=None,
+        )
+    except (AuditRepositoryError, ValueError) as exc:
+        # Emit only safe metadata — never credentials, identities, or raw DB errors.
+        logger.warning(
+            "Audit log write failed: action=%s result=%s error=%s",
+            action,
+            result,
+            type(exc).__name__,
+        )
 
 
 def _apply_no_store(response):
@@ -142,6 +169,11 @@ def register_submit():
             )
         )
     except RegistrationConflictError:
+        _safe_log_auth_event(
+            action="auth.register",
+            result="failure",
+            actor_user_id=None,
+        )
         return _apply_no_store(
             make_response(
                 render_template(
@@ -153,6 +185,11 @@ def register_submit():
             )
         )
     except RegistrationError:
+        _safe_log_auth_event(
+            action="auth.register",
+            result="failure",
+            actor_user_id=None,
+        )
         return _apply_no_store(
             make_response(
                 render_template(
@@ -212,6 +249,11 @@ def login_submit():
     try:
         auth_result = authenticate_user(email=email, password=password)
     except InvalidCredentialsError:
+        _safe_log_auth_event(
+            action="auth.login",
+            result="failure",
+            actor_user_id=None,
+        )
         return _apply_no_store(
             make_response(
                 render_template(
@@ -223,6 +265,11 @@ def login_submit():
             )
         )
     except AuthenticationError:
+        _safe_log_auth_event(
+            action="auth.login",
+            result="failure",
+            actor_user_id=None,
+        )
         return _apply_no_store(
             make_response(
                 render_template(
@@ -234,22 +281,38 @@ def login_submit():
             )
         )
 
+    authenticated_user_id = auth_result.user.id
+
     # Clear any prior session to prevent session fixation, then store only the
     # minimum non-sensitive identity fields (never private keys or hashes).
     session.clear()
     session.permanent = True
-    session["user_id"] = str(auth_result.user.id)
+    session["user_id"] = str(authenticated_user_id)
     session["username"] = auth_result.user.username
     session["email"] = auth_result.user.email
     session["account_status"] = auth_result.user.account_status
     del auth_result
+
+    _safe_log_auth_event(
+        action="auth.login",
+        result="success",
+        actor_user_id=authenticated_user_id,
+    )
 
     return redirect(url_for("auth.dashboard"))
 
 
 @auth_bp.post("/logout")
 def logout():
+    user_id = session.get("user_id")
+    is_authenticated = isinstance(user_id, str) and bool(user_id)
     session.clear()
+    if is_authenticated:
+        _safe_log_auth_event(
+            action="auth.logout",
+            result="success",
+            actor_user_id=user_id,
+        )
     return redirect(url_for("auth.login"))
 
 

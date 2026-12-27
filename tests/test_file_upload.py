@@ -30,6 +30,7 @@ from app.files.upload import (
     UploadResult,
     upload_encrypted_file,
 )
+from app.models.audit_repository import AuditRepositoryError
 from app.models.file_repository import (
     GLOBAL_QUOTA_ADVISORY_LOCK_ID,
     OPAQUE_MIME_TYPE,
@@ -153,10 +154,16 @@ class S3StorageAdapterTests(unittest.TestCase):
         app = create_app("testing")
         app.config["S3_ENDPOINT_URL"] = ""
         app.config["S3_BUCKET_NAME"] = ""
+        app.config["S3_REGION"] = ""
         app.config["S3_ACCESS_KEY_ID"] = ""
         app.config["S3_SECRET_ACCESS_KEY"] = ""
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("S3_") and not k.startswith("AWS_")
+        }
         with app.app_context():
-            with patch.dict(os.environ, {}, clear=False):
+            with patch.dict(os.environ, clean_env, clear=True):
                 with self.assertRaises(ObjectStorageConfigError):
                     load_s3_config()
 
@@ -164,11 +171,18 @@ class S3StorageAdapterTests(unittest.TestCase):
         app = create_app("testing")
         app.config["S3_ENDPOINT_URL"] = "http://storage.example.com"
         app.config["S3_BUCKET_NAME"] = "vaultlayer"
+        app.config["S3_REGION"] = "us-east-2"
         app.config["S3_ACCESS_KEY_ID"] = "key"
         app.config["S3_SECRET_ACCESS_KEY"] = "secret"
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("S3_") and not k.startswith("AWS_")
+        }
         with app.app_context():
-            with self.assertRaises(ObjectStorageConfigError):
-                load_s3_config()
+            with patch.dict(os.environ, clean_env, clear=True):
+                with self.assertRaises(ObjectStorageConfigError):
+                    load_s3_config()
 
     def test_s3_config_repr_redacts_secrets(self) -> None:
         cfg = S3StorageConfig(
@@ -246,8 +260,16 @@ class FileRepositoryTests(unittest.TestCase):
     def test_atomic_create_file_reserves_quota_and_inserts_owner_rows(self) -> None:
         cursor = _FakeFileCursor()
         conn = _FakeFileConnection(cursor)
-        record = create_file_with_owner_access(**self.base_kwargs, conn=conn)
+        with patch("app.models.file_repository.log_event") as mock_audit:
+            record = create_file_with_owner_access(**self.base_kwargs, conn=conn)
 
+        mock_audit.assert_called_once_with(
+            action="file.upload",
+            result="success",
+            actor_user_id=self.owner_id,
+            file_id=self.file_id,
+            conn=conn,
+        )
         self.assertIsInstance(record, FileRecord)
         self.assertEqual(record.id, self.file_id)
         self.assertEqual(record.mime_type, OPAQUE_MIME_TYPE)
@@ -292,6 +314,18 @@ class FileRepositoryTests(unittest.TestCase):
         self.assertIsNone(ctx.exception.__cause__)
         self.assertEqual(conn_err.rolled_back, 1)
         self.assertEqual(conn_err.committed, 0)
+
+        audit_conn = _FakeFileConnection(_FakeFileCursor())
+        with patch(
+            "app.models.file_repository.log_event",
+            side_effect=AuditRepositoryError("raw audit secret"),
+        ):
+            with self.assertRaises(FileRepositoryError) as audit_ctx:
+                create_file_with_owner_access(**self.base_kwargs, conn=audit_conn)
+        self.assertNotIn("raw audit secret", str(audit_ctx.exception))
+        self.assertIsNone(audit_ctx.exception.__cause__)
+        self.assertEqual(audit_conn.rolled_back, 1)
+        self.assertEqual(audit_conn.committed, 0)
 
 
 class FileUploadServiceTests(unittest.TestCase):
@@ -555,10 +589,13 @@ class FileUploadRouteTests(unittest.TestCase):
             file_hash="b" * 64,
             created_at=datetime(2026, 12, 24, 12, 30, 0, tzinfo=timezone.utc),
         )
-        with patch(
-            "app.files.routes.upload_encrypted_file",
-            return_value=UploadResult(file=fake_record),
-        ) as mock_upload:
+        with (
+            patch(
+                "app.files.routes.upload_encrypted_file",
+                return_value=UploadResult(file=fake_record),
+            ) as mock_upload,
+            patch("app.files.routes.log_event") as mock_audit,
+        ):
             resp = self.client.post(
                 "/files/upload",
                 data={
@@ -575,6 +612,8 @@ class FileUploadRouteTests(unittest.TestCase):
         self.assertNotIn("secret bytes", body)
         self.assertNotIn("PRIVATE KEY", body)
         self.assertNotIn("text/html", mock_upload.call_args.kwargs)
+        # Success audit runs atomically inside create_file_with_owner_access(), never duplicated in route.
+        mock_audit.assert_not_called()
 
     def test_upload_error_responses_and_rate_limit(self) -> None:
         self.app.config["UPLOAD_RATE_LIMIT"] = "2 per minute"
@@ -591,9 +630,12 @@ class FileUploadRouteTests(unittest.TestCase):
         )
 
         # Storage unconfigured -> 503
-        with patch(
-            "app.files.routes.upload_encrypted_file",
-            side_effect=StorageUnavailableError("Cloud object storage is not configured yet."),
+        with (
+            patch(
+                "app.files.routes.upload_encrypted_file",
+                side_effect=StorageUnavailableError("Cloud object storage is not configured yet."),
+            ),
+            patch("app.files.routes.log_event") as mock_fail_audit,
         ):
             resp = self.client.post(
                 "/files/upload",
@@ -604,6 +646,12 @@ class FileUploadRouteTests(unittest.TestCase):
                 content_type="multipart/form-data",
             )
         self.assertEqual(resp.status_code, 503)
+        mock_fail_audit.assert_called_once_with(
+            action="file.upload",
+            result="failure",
+            actor_user_id=self.user_id,
+            file_id=None,
+        )
 
         # 3rd request hits 2/min limit -> 429
         limited = self.client.post(
@@ -647,7 +695,10 @@ class FileUploadRouteTests(unittest.TestCase):
 
     def test_upload_exceeding_5_mib_returns_413(self) -> None:
         csrf_token = self._login_session()
-        with patch("app.files.routes.upload_encrypted_file") as mock_upload:
+        with (
+            patch("app.files.routes.upload_encrypted_file") as mock_upload,
+            patch("app.files.routes.log_event") as mock_audit,
+        ):
             resp = self.client.post(
                 "/files/upload",
                 data={
@@ -659,6 +710,48 @@ class FileUploadRouteTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 413)
         self.assertIn("5 MiB", resp.get_data(as_text=True))
         mock_upload.assert_not_called()
+        mock_audit.assert_called_once_with(
+            action="file.upload",
+            result="denied",
+            actor_user_id=self.user_id,
+            file_id=None,
+        )
+
+    def test_upload_quota_and_audit_failure_warning_are_safe(self) -> None:
+        csrf_token = self._login_session()
+        with (
+            patch(
+                "app.files.routes.upload_encrypted_file",
+                side_effect=FileQuotaExceededError("Upload exceeds your available storage quota."),
+            ),
+            patch(
+                "app.files.routes.log_event",
+                side_effect=AuditRepositoryError("postgresql://secret-dsn"),
+            ) as mock_audit,
+            self.assertLogs("app.files.routes", level="WARNING") as log_ctx,
+        ):
+            resp = self.client.post(
+                "/files/upload",
+                data={
+                    "csrf_token": csrf_token,
+                    "file": (io.BytesIO(b"secret payload"), "sensitive-name.txt"),
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(resp.status_code, 400)
+        mock_audit.assert_called_once_with(
+            action="file.upload",
+            result="denied",
+            actor_user_id=self.user_id,
+            file_id=None,
+        )
+        joined = "\n".join(log_ctx.output)
+        self.assertIn("action=file.upload", joined)
+        self.assertIn("result=denied", joined)
+        self.assertIn("error=AuditRepositoryError", joined)
+        self.assertNotIn("sensitive-name.txt", joined)
+        self.assertNotIn("secret payload", joined)
+        self.assertNotIn("secret-dsn", joined)
 
     def test_request_exceeding_max_content_length_returns_413(self) -> None:
         csrf_token = self._login_session()

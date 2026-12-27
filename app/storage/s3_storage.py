@@ -82,28 +82,81 @@ def _read_setting(name: str) -> str:
     return (value or "").strip() if isinstance(value, str) else ""
 
 
-def load_s3_config() -> S3StorageConfig:
-    """Load and strictly validate S3-compatible storage environment variables."""
-    endpoint_url = _read_setting("S3_ENDPOINT_URL")
-    bucket_name = _read_setting("S3_BUCKET_NAME")
-    region = _read_setting("S3_REGION") or "auto"
-    access_key_id = _read_setting("S3_ACCESS_KEY_ID")
-    secret_access_key = _read_setting("S3_SECRET_ACCESS_KEY")
+def _read_setting_with_fallback(primary: str, fallback: str) -> str:
+    """Resolve a setting using ``primary`` first, falling back to ``fallback``."""
+    return _read_setting(primary) or _read_setting(fallback)
 
-    if not endpoint_url or not bucket_name or not access_key_id or not secret_access_key:
-        raise ObjectStorageConfigError("Object storage is not configured.")
 
-    parsed = urlsplit(endpoint_url)
+def _validate_endpoint_url(endpoint_url: str) -> str:
+    """Strictly validate the S3-compatible endpoint URL without exposing it."""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in endpoint_url):
+        raise ObjectStorageConfigError("Object storage endpoint configuration is invalid.")
+
+    try:
+        parsed = urlsplit(endpoint_url)
+        _ = parsed.port
+    except ValueError:
+        raise ObjectStorageConfigError(
+            "Object storage endpoint configuration is invalid."
+        ) from None
+
     host = (parsed.hostname or "").lower()
     if parsed.scheme not in ("https", "http") or not host:
         raise ObjectStorageConfigError("Object storage endpoint configuration is invalid.")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
+        raise ObjectStorageConfigError(
+            "Object storage endpoint must not contain embedded credentials."
+        )
+    if parsed.query or "?" in endpoint_url:
+        raise ObjectStorageConfigError(
+            "Object storage endpoint must not contain query parameters."
+        )
+    if parsed.fragment or "#" in endpoint_url:
+        raise ObjectStorageConfigError(
+            "Object storage endpoint must not contain URL fragments."
+        )
     if parsed.scheme != "https" and host not in LOOPBACK_HOSTS:
         raise ObjectStorageConfigError(
             "Object storage endpoint must use HTTPS for remote hosts."
         )
+    return endpoint_url
+
+
+def load_s3_config() -> S3StorageConfig:
+    """Load and strictly validate S3-compatible storage settings.
+
+    Precedence (highest to lowest):
+      - ``S3_ENDPOINT_URL`` -> ``AWS_ENDPOINT_URL_S3``
+      - ``S3_REGION`` -> ``AWS_REGION``
+      - ``S3_ACCESS_KEY_ID`` -> ``AWS_ACCESS_KEY_ID``
+      - ``S3_SECRET_ACCESS_KEY`` -> ``AWS_SECRET_ACCESS_KEY``
+      - ``S3_BUCKET_NAME`` (explicitly required; no AWS fallback)
+    """
+    endpoint_url = _read_setting_with_fallback("S3_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3")
+    bucket_name = _read_setting("S3_BUCKET_NAME")
+    region = _read_setting_with_fallback("S3_REGION", "AWS_REGION")
+    access_key_id = _read_setting_with_fallback("S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID")
+    secret_access_key = _read_setting_with_fallback(
+        "S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"
+    )
+
+    if (
+        not endpoint_url
+        or not bucket_name
+        or not region
+        or not access_key_id
+        or not secret_access_key
+    ):
+        raise ObjectStorageConfigError("Object storage is not configured.")
+
+    validated_endpoint = _validate_endpoint_url(endpoint_url)
 
     return S3StorageConfig(
-        endpoint_url=endpoint_url,
+        endpoint_url=validated_endpoint,
         bucket_name=bucket_name,
         region=region,
         access_key_id=access_key_id,
@@ -153,6 +206,7 @@ class S3ObjectStorage:
                 aws_secret_access_key=self._config.secret_access_key,
                 config=Config(
                     signature_version="s3v4",
+                    s3={"addressing_style": "path"},
                     connect_timeout=10,
                     read_timeout=20,
                     retries={"max_attempts": 2, "mode": "standard"},

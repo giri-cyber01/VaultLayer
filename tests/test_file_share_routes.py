@@ -28,6 +28,7 @@ from app.files.sharing import (
     ShareResult,
     ShareValidationError,
 )
+from app.models.audit_repository import AuditRepositoryError
 
 
 _CSRF_INPUT_RE = re.compile(r'name="csrf_token"\s+value="([^"]+)"')
@@ -133,6 +134,7 @@ class FileShareRouteTests(unittest.TestCase):
                 "app.files.routes.get_dashboard_file_items",
                 return_value=[self.dashboard_item],
             ),
+            patch("app.files.routes.log_event") as mock_audit,
             self.assertNoLogs(level=logging.DEBUG),
         ):
             resp = self.client.post(
@@ -149,6 +151,8 @@ class FileShareRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(resp.status_code, 201)
+        # Success audit runs atomically inside create_file_share(), never duplicated in route.
+        mock_audit.assert_not_called()
         self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
         self.assertEqual(resp.headers.get("Pragma"), "no-cache")
 
@@ -257,7 +261,10 @@ class FileShareRouteTests(unittest.TestCase):
         ):
             for exc, expected_status, expected_text in cases:
                 with self.subTest(exc=type(exc).__name__, status=expected_status):
-                    with patch("app.files.routes.share_encrypted_file", side_effect=exc):
+                    with (
+                        patch("app.files.routes.share_encrypted_file", side_effect=exc),
+                        patch("app.files.routes.log_event") as mock_case_audit,
+                    ):
                         resp = self.client.post(
                             f"/files/{self.file_id}/share",
                             data={
@@ -267,6 +274,34 @@ class FileShareRouteTests(unittest.TestCase):
                             },
                         )
                     self.assertEqual(resp.status_code, expected_status)
+                    if isinstance(exc, ShareNotFoundOrDeniedError):
+                        mock_case_audit.assert_called_once_with(
+                            action="share.grant",
+                            result="denied",
+                            actor_user_id=self.owner_id,
+                            file_id=None,
+                        )
+                    elif isinstance(exc, ShareConflictError):
+                        mock_case_audit.assert_called_once_with(
+                            action="share.grant",
+                            result="denied",
+                            actor_user_id=self.owner_id,
+                            file_id=str(self.file_id),
+                        )
+                    elif isinstance(exc, ShareAuthenticationError):
+                        mock_case_audit.assert_called_once_with(
+                            action="share.grant",
+                            result="failure",
+                            actor_user_id=self.owner_id,
+                            file_id=str(self.file_id),
+                        )
+                    else:
+                        mock_case_audit.assert_called_once_with(
+                            action="share.grant",
+                            result="failure",
+                            actor_user_id=self.owner_id,
+                            file_id=None,
+                        )
                     self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
                     body = resp.get_data(as_text=True)
                     self.assertIn("Your Accessible Files", body)
@@ -304,6 +339,7 @@ class FileShareRouteTests(unittest.TestCase):
                 "app.files.routes.get_dashboard_file_items",
                 return_value=[self.dashboard_item],
             ),
+            patch("app.files.routes.log_event") as mock_unexp_audit,
             self.assertNoLogs(level=logging.DEBUG),
         ):
             resp = self.client.post(
@@ -316,6 +352,12 @@ class FileShareRouteTests(unittest.TestCase):
             )
 
         self.assertEqual(resp.status_code, 500)
+        mock_unexp_audit.assert_called_once_with(
+            action="share.grant",
+            result="failure",
+            actor_user_id=self.owner_id,
+            file_id=None,
+        )
         self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
         body = resp.get_data(as_text=True)
         self.assertIn("Your Accessible Files", body)
@@ -339,9 +381,12 @@ class FileShareRouteTests(unittest.TestCase):
         self.app.config["SHARE_RATE_LIMIT"] = "2 per minute"
         csrf_token = self._login_session()
 
-        with patch(
-            "app.files.routes.share_encrypted_file",
-            side_effect=ShareAuthenticationError(GENERIC_SHARE_AUTH_MESSAGE),
+        with (
+            patch(
+                "app.files.routes.share_encrypted_file",
+                side_effect=ShareAuthenticationError(GENERIC_SHARE_AUTH_MESSAGE),
+            ),
+            patch("app.files.routes.log_event"),
         ):
             for _ in range(2):
                 resp = self.client.post(
@@ -464,6 +509,7 @@ class FileShareRouteTests(unittest.TestCase):
                 "app.files.routes.get_dashboard_file_items",
                 return_value=[self.dashboard_item],
             ),
+            patch("app.files.routes.log_event"),
         ):
             resp = self.client.post(
                 f"/files/{self.file_id}/share",
@@ -541,6 +587,42 @@ class FileShareRouteTests(unittest.TestCase):
         self.assertNotIn('class="share-form"', body)
         self.assertNotIn(">Share File<", body)
         self.assertIn("Shared access only", body)
+
+    def test_share_audit_failure_logs_sanitized_warning_without_recipient_data(self) -> None:
+        csrf_token = self._login_session()
+        secret_recipient = "secret-recipient@example.com"
+        secret_pw = "Owner-Pw-Secret!2026"
+        with (
+            patch(
+                "app.files.routes.share_encrypted_file",
+                side_effect=ShareConflictError(GENERIC_SHARE_CONFLICT_MESSAGE),
+            ),
+            patch(
+                "app.files.routes.log_event",
+                side_effect=AuditRepositoryError("postgresql://secret-dsn"),
+            ),
+            patch(
+                "app.files.routes.get_dashboard_file_items",
+                return_value=[self.dashboard_item],
+            ),
+            self.assertLogs("app.files.routes", level="WARNING") as log_ctx,
+        ):
+            resp = self.client.post(
+                f"/files/{self.file_id}/share",
+                data={
+                    "csrf_token": csrf_token,
+                    "recipient_email": secret_recipient,
+                    "owner_password": secret_pw,
+                },
+            )
+        self.assertEqual(resp.status_code, 409)
+        joined = "\n".join(log_ctx.output)
+        self.assertIn("action=share.grant", joined)
+        self.assertIn("result=denied", joined)
+        self.assertIn("error=AuditRepositoryError", joined)
+        self.assertNotIn(secret_recipient, joined)
+        self.assertNotIn(secret_pw, joined)
+        self.assertNotIn("secret-dsn", joined)
 
 
 if __name__ == "__main__":

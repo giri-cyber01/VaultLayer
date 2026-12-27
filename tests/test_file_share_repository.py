@@ -14,6 +14,7 @@ from uuid import uuid4
 import psycopg
 from psycopg import errors as pg_errors
 
+from app.models.audit_repository import AuditRepositoryError
 from app.models.database import DatabaseConnectionError
 from app.models.file_repository import (
     FileRepositoryError,
@@ -192,7 +193,10 @@ class FileShareRepositoryTests(unittest.TestCase):
         )
         conn = _FakeShareConnection(cursor)
 
-        with self._patch_managed_conn(conn):
+        with (
+            self._patch_managed_conn(conn),
+            patch("app.models.file_repository.log_event") as mock_audit,
+        ):
             record = create_file_share(
                 file_id=self.file_id,
                 owner_id=self.owner_id,
@@ -200,6 +204,14 @@ class FileShareRepositoryTests(unittest.TestCase):
                 recipient_wrapped_dek=self.recipient_wrapped_dek,
                 key_version=4,
             )
+
+        mock_audit.assert_called_once_with(
+            action="share.grant",
+            result="success",
+            actor_user_id=self.owner_id,
+            file_id=self.file_id,
+            conn=conn,
+        )
 
         self.assertIsInstance(record, ShareRecord)
         self.assertEqual(record.file_access_id, self.file_access_id)
@@ -247,11 +259,19 @@ class FileShareRepositoryTests(unittest.TestCase):
         )
         conn = _FakeShareConnection(cursor)
 
-        record = create_file_share(
+        with patch("app.models.file_repository.log_event") as mock_audit:
+            record = create_file_share(
+                file_id=self.file_id,
+                owner_id=self.owner_id,
+                recipient_user_id=self.recipient_id,
+                recipient_wrapped_dek=self.recipient_wrapped_dek,
+                conn=conn,
+            )
+        mock_audit.assert_called_once_with(
+            action="share.grant",
+            result="success",
+            actor_user_id=self.owner_id,
             file_id=self.file_id,
-            owner_id=self.owner_id,
-            recipient_user_id=self.recipient_id,
-            recipient_wrapped_dek=self.recipient_wrapped_dek,
             conn=conn,
         )
         self.assertEqual(record.key_version, 7)
@@ -361,6 +381,30 @@ class FileShareRepositoryTests(unittest.TestCase):
         self.assertNotIn("connection lost secret", str(ctx.exception))
         self.assertEqual(fail_conn.rolled_back, 1)
         self.assertEqual(fail_conn.committed, 0)
+
+        # Audit log failure rolls back recipient file_access + access_policies grants.
+        audit_cursor = _FakeShareCursor(
+            owner_row=(self.file_id, self.owner_id, 1),
+            access_row=(self.file_access_id, self.granted_at),
+            policy_row=(self.access_policy_id,),
+        )
+        audit_conn = _FakeShareConnection(audit_cursor)
+        with patch(
+            "app.models.file_repository.log_event",
+            side_effect=AuditRepositoryError("raw audit secret"),
+        ):
+            with self.assertRaises(FileRepositoryError) as audit_ctx:
+                create_file_share(
+                    file_id=self.file_id,
+                    owner_id=self.owner_id,
+                    recipient_user_id=self.recipient_id,
+                    recipient_wrapped_dek=self.recipient_wrapped_dek,
+                    conn=audit_conn,
+                )
+        self.assertNotIn("raw audit secret", str(audit_ctx.exception))
+        self.assertIsNone(audit_ctx.exception.__cause__)
+        self.assertEqual(audit_conn.rolled_back, 1)
+        self.assertEqual(audit_conn.committed, 0)
 
     def test_create_file_share_validates_inputs_before_opening_connection(self) -> None:
         with patch("app.models.file_repository.db_connection") as mock_open:
